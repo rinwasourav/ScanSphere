@@ -1,0 +1,9 @@
+{
+  "target": "https://example.com",
+  "max_pages": 50,
+  "threads": 10,
+  "delay": 0.2,
+  "format": "json",
+  "output": "reports/example_scan.json",
+  "render_js": false
+}

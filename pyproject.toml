@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "webscanner"
+version = "2.0.0"
+description = "Lightweight web application vulnerability scanner (SQLi, XSS, CMDi, LFI, open redirect, cookie & header checks)."
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+authors = [{ name = "Sourav Rinwa", email = "souravrinwa0@gmail.com" }]
+dependencies = [
+    "requests>=2.31",
+    "beautifulsoup4>=4.12",
+    "lxml>=5.0",
+]
+
+[project.optional-dependencies]
+js = ["playwright>=1.40"]
+dev = [
+    "pytest>=7.0",
+    "flask>=3.0",
+    "pytest-cov>=4.0",
+    "ruff>=0.1.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/souravrinwa0/webscanner"
+Repository = "https://github.com/souravrinwa0/webscanner"
+Issues = "https://github.com/souravrinwa0/webscanner/issues"
+
+[project.scripts]
+webscan = "webscanner.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["webscanner*"]
+

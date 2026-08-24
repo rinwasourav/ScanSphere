@@ -1,0 +1,57 @@
+name: Bug Report
+description: Create a report to help us improve WebScanner
+title: "[BUG]: "
+labels: ["bug"]
+assignees: []
+
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for taking the time to report a bug! Please ensure you have tested with the latest version of WebScanner.
+
+  - type: input
+    id: target-type
+    attributes:
+      label: Target Application Tech Stack / Type
+      description: What type of application were you scanning (e.g. Django, Express, Single Page App)?
+      placeholder: e.g. Next.js SPA with React
+    validations:
+      required: false
+
+  - type: textarea
+    id: expected-behavior
+    attributes:
+      label: Expected Behavior
+      description: A clear and concise description of what you expected to happen.
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual-behavior
+    attributes:
+      label: Actual Behavior / Output Log
+      description: What actually happened? Please paste command line output or error traces here.
+      render: shell
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction-steps
+    attributes:
+      label: Steps to Reproduce
+      description: |
+        Steps to reproduce the behavior:
+        1. Run `webscan <url> --options`
+        2. See error...
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: Environment Info
+      description: Operating system and Python version
+      placeholder: macOS 14.5 / Python 3.11.4 / WebScanner 2.0.0
+    validations:
+      required: true
