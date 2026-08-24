@@ -1,7 +1,7 @@
-# 🛡️ WebScanner
+# 🛡️ ScanSphere (WebScanner)
 
-[![CI & Tests](https://github.com/souravrinwa0/webscanner/actions/workflows/ci.yml/badge.svg)](https://github.com/souravrinwa0/webscanner/actions)
-[![Python Version](https://img.shields.io/badge/python-3.9%20%7C%203.10%20%7C%203.11%20%7C%203.12%20%7C%203.13-blue.svg)](https://github.com/souravrinwa0/webscanner)
+[![CI & Tests](https://github.com/rinwasourav/ScanSphere/actions/workflows/ci.yml/badge.svg)](https://github.com/rinwasourav/ScanSphere/actions)
+[![Python Version](https://img.shields.io/badge/python-3.9%20%7C%203.10%20%7C%203.11%20%7C%203.12%20%7C%203.13-blue.svg)](https://github.com/rinwasourav/ScanSphere)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Code Style: Ruff](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)](https://github.com/astral-sh/ruff)
 

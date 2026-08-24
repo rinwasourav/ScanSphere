@@ -26,9 +26,9 @@ dev = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/souravrinwa0/webscanner"
-Repository = "https://github.com/souravrinwa0/webscanner"
-Issues = "https://github.com/souravrinwa0/webscanner/issues"
+Homepage = "https://github.com/rinwasourav/ScanSphere"
+Repository = "https://github.com/rinwasourav/ScanSphere"
+Issues = "https://github.com/rinwasourav/ScanSphere/issues"
 
 [project.scripts]
 webscan = "webscanner.cli:main"
