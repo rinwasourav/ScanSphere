@@ -7,6 +7,8 @@ from urllib.parse import urljoin, urlparse
 import requests
 from bs4 import BeautifulSoup
 
+from .security.transport import get_transport
+
 log = logging.getLogger("scanner")
 
 
@@ -25,15 +27,27 @@ def apply_raw_cookies(session, target_url, cookie_string):
     log.info(f"[*] Loaded {count} cookie(s) from --cookie into the session.")
 
 
-def perform_login(session, login_url, username, password, user_field, pass_field):
+def perform_login(
+    session,
+    login_url,
+    username,
+    password,
+    user_field,
+    pass_field,
+    success_indicator=None,
+    failure_indicator=None,
+):
     """Generic form-based login: fetches the login page, auto-detects any
     hidden fields (CSRF tokens, etc.) and submits them alongside the given
     credentials.
     """
+    transport = get_transport(session)
     try:
-        res = session.get(login_url, timeout=5)
-    except requests.RequestException as e:
-        log.error(f"[!] Could not fetch login page {login_url}: {e}")
+        res = transport.request("GET", login_url, timeout=(5, 10))
+    except requests.RequestException:
+        log.error(
+            "[!] Could not fetch the login page; check the URL and network access."
+        )
         sys.exit(1)
 
     soup = BeautifulSoup(res.text, "html.parser")
@@ -56,19 +70,38 @@ def perform_login(session, login_url, username, password, user_field, pass_field
     data[user_field] = username
     data[pass_field] = password
 
-    log.info(f"[*] Logging in as '{username}' at {post_url} ...")
+    log.info("[*] Submitting login form.")
     try:
         if method == "get":
-            login_res = session.get(post_url, params=data, timeout=5)
+            login_res = transport.request("GET", post_url, params=data, timeout=(5, 10))
         else:
-            login_res = session.post(post_url, data=data, timeout=5)
-    except requests.RequestException as e:
-        log.error(f"[!] Login request failed: {e}")
+            login_res = transport.request("POST", post_url, data=data, timeout=(5, 10))
+    except requests.RequestException:
+        log.error("[!] Login request failed; check the URL and network access.")
         sys.exit(1)
 
-    if login_res.status_code >= 400:
+    if login_res.status_code >= 400 or (
+        failure_indicator and failure_indicator in login_res.text
+    ):
         log.warning(
             f"[!] Login POST returned HTTP {login_res.status_code} — check field names/credentials."
         )
-    else:
-        log.info("[*] Login request sent. Continuing with the authenticated session.")
+        return False
+    if success_indicator:
+        if success_indicator not in login_res.text:
+            log.warning(
+                "[!] Login status is unverified: configured success indicator was not found."
+            )
+            return False
+    elif not (
+        urlparse(login_res.url).path.rstrip("/") != urlparse(login_url).path.rstrip("/")
+        and bool(session.cookies)
+    ):
+        log.warning(
+            "[!] Login status is unverified: HTTP status alone does not confirm authentication."
+        )
+        return False
+    log.info(
+        "[*] Login completed; authentication status should be confirmed against a protected page."
+    )
+    return True

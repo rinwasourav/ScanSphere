@@ -57,4 +57,7 @@ def live_server():
 def session():
     """A fresh requests.Session per test so cookie state doesn't leak
     between tests."""
-    return requests.Session()
+    session = requests.Session()
+    # These integration tests target an explicitly controlled loopback fixture.
+    session.webscanner_allow_private = True
+    return session

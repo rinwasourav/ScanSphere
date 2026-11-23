@@ -7,23 +7,55 @@ from urllib.parse import urljoin, urlparse
 import requests
 from bs4 import BeautifulSoup
 
+from .security.scan_safety import is_sensitive_workflow
+from .security.transport import RequestBudgetExceeded, get_transport
+
 log = logging.getLogger("scanner")
 
 
 class WebCrawler:
     def __init__(
-        self, seed_url, session, delay_state=None, browser=None, reauth_callback=None
+        self,
+        seed_url,
+        session,
+        delay_state=None,
+        browser=None,
+        reauth_callback=None,
+        browser_navigation_timeout_ms=15000,
     ):
         self.seed_url = seed_url
         self.domain = urlparse(seed_url).netloc
         self.session = session
+        seed = urlparse(seed_url)
+        seed_host = seed.hostname.lower() if seed.hostname else None
+        if seed_host and not getattr(session, "webscanner_scope_hosts", None):
+            session.webscanner_scope_hosts = {seed_host}
+        if seed_host and not getattr(session, "webscanner_scope_authorities", None):
+            session.webscanner_scope_authorities = {
+                (seed_host, 80),
+                (seed_host, 443),
+            }
+            if seed.port:
+                session.webscanner_scope_authorities.add((seed_host, seed.port))
+        self.transport = get_transport(session)
         self.delay_state = delay_state or {"current": 0.0}
         self.browser = browser
+        self.browser_navigation_timeout_ms = browser_navigation_timeout_ms
         self.reauth_callback = reauth_callback
         self.visited_urls = set()
         self.queued_normalized = set()
         self.crawl_queue = [seed_url]
         self.discovered_forms = []
+        self.skipped_sensitive = False
+        self.closed_popups = 0
+
+    def _register_popup_cleanup(self, context, primary_page):
+        def close_popup(opened_page):
+            if opened_page != primary_page:
+                self.closed_popups += 1
+                opened_page.close()
+
+        context.on("page", close_popup)
 
     def normalize_url(self, url):
         """Strips fragments/query and standardizes paths to maintain a unique map."""
@@ -36,6 +68,17 @@ class WebCrawler:
         for form in soup.find_all("form"):
             action = form.get("action") or url
             target_url = urljoin(url, action)
+            try:
+                self.transport.policy.validate(target_url)
+            except requests.RequestException:
+                log.warning("[!] Skipping form with an out-of-scope action URL.")
+                continue
+            host = (urlparse(target_url).hostname or "").lower()
+            if self.transport.policy.scope_hosts and host not in (
+                self.transport.policy.scope_hosts | self.transport.policy.allowed_hosts
+            ):
+                log.warning("[!] Skipping form with an out-of-scope action host.")
+                continue
             method = form.get("method", "get").lower()
 
             inputs = []
@@ -67,7 +110,7 @@ class WebCrawler:
         sitemap_urls = []
 
         try:
-            res = self.session.get(f"{base}/robots.txt", timeout=5)
+            res = self.transport.request("GET", f"{base}/robots.txt", timeout=(5, 10))
             if res.status_code == 200:
                 for line in res.text.splitlines():
                     line = line.strip()
@@ -87,7 +130,7 @@ class WebCrawler:
 
         for sitemap_url in sitemap_urls:
             try:
-                res = self.session.get(sitemap_url, timeout=5)
+                res = self.transport.request("GET", sitemap_url, timeout=(5, 10))
                 if res.status_code != 200:
                     continue
                 try:
@@ -100,7 +143,18 @@ class WebCrawler:
                 continue
 
     def _queue_if_new(self, url):
-        if urlparse(url).netloc != self.domain:
+        if urlparse(url).netloc.lower() != self.domain.lower():
+            return
+        if is_sensitive_workflow(url):
+            self.skipped_sensitive = True
+            log.warning(
+                "[!] Skipping a discovered link associated with a sensitive workflow."
+            )
+            return
+        try:
+            self.transport.policy.validate(url)
+        except requests.RequestException:
+            log.warning("[!] Skipping out-of-scope discovered URL.")
             return
         norm = self.normalize_url(url)
         if norm not in self.visited_urls and norm not in self.queued_normalized:
@@ -109,23 +163,21 @@ class WebCrawler:
 
     def _fetch_static(self, url):
         """Fetches a page with plain HTTP. Returns (final_url, content_type, html_text)."""
-        while True:
-            response = self.session.get(url, timeout=5, allow_redirects=True)
-            if response.status_code == 429:
-                self.delay_state["current"] = max(self.delay_state["current"] * 2, 1.0)
-                log.warning(
-                    f"[!] 429 Too Many Requests. Increased delay to {self.delay_state['current']}s. Sleeping..."
-                )
-                time.sleep(self.delay_state["current"])
-                continue
-            return response.url, response.headers.get("Content-Type", ""), response.text
+        response = self.transport.request("GET", url, timeout=(5, 10))
+        return response.url, response.headers.get("Content-Type", ""), response.text
 
     def _fetch_rendered(self, url, browser):
         """Fetches a page through a real (headless) browser so client-side
         rendered content — SPA frameworks, JS-injected forms/links — shows
         up in the HTML we parse, which plain requests.get can never see.
         """
-        page = browser.new_page(user_agent=self.session.headers.get("User-Agent"))
+        context = browser.new_context(
+            user_agent=self.session.headers.get("User-Agent"),
+            service_workers="block",
+        )
+        context.route("**/*", self._guard_browser_route)
+        page = context.new_page()
+        self._register_popup_cleanup(context, page)
         try:
             # Carry over the requests session's cookies so JS-rendered pages
             # behind the same login work too.
@@ -140,12 +192,26 @@ class WebCrawler:
             ]
             if cookies:
                 page.context.add_cookies(cookies)
-            page.goto(url, timeout=15000, wait_until="networkidle")
+            self.transport.policy.validate(url)
+            remaining_ms = int((self.transport.deadline - time.monotonic()) * 1000)
+            if remaining_ms <= 0:
+                raise RequestBudgetExceeded(
+                    "Scan deadline exceeded in browser navigation"
+                )
+            page.goto(
+                url,
+                timeout=min(self.browser_navigation_timeout_ms, remaining_ms),
+                wait_until="networkidle",
+            )
             final_url = page.url
             html_text = page.content()
             return final_url, "text/html", html_text
         finally:
-            page.close()
+            context.close()
+
+    def _guard_browser_route(self, route):
+        """Proxy browser loads through the scoped, DNS-pinned byte-limited client."""
+        self.transport.fulfill_browser_route(route)
 
     def run(self, max_pages=15):
         """Runs the Breadth-First Search (BFS) crawling loop."""
@@ -154,11 +220,18 @@ class WebCrawler:
             + (" (JS rendering enabled)" if self.browser else "")
         )
         pages_parsed = 0
+        if is_sensitive_workflow(self.seed_url):
+            self.skipped_sensitive = True
+            log.warning(
+                "[!] Refusing to request a seed URL associated with a sensitive workflow."
+            )
+            return [], []
         self.queued_normalized.add(self.normalize_url(self.seed_url))
         self.seed_from_robots_and_sitemap()
 
         try:
             while self.crawl_queue and pages_parsed < max_pages:
+                self.transport.check_cancelled()
                 current_url = self.crawl_queue.pop(0)
                 normalized = self.normalize_url(current_url)
 
@@ -166,7 +239,7 @@ class WebCrawler:
                     continue
 
                 try:
-                    log.info(f"    -> Crawling: {current_url}")
+                    log.info("    -> Crawling a URL within the configured scan scope.")
                     if self.browser:
                         final_url, content_type, html_text = self._fetch_rendered(
                             current_url, self.browser
@@ -187,7 +260,7 @@ class WebCrawler:
                             continue
                         else:
                             log.warning(
-                                f"[!] {current_url} redirected to {final_url} — your session does not appear to be "
+                                "[!] A page redirected to a login page — your session does not appear to be "
                                 "authenticated. Check that --cookie is fresh/still logged-in, or use --login-url instead."
                             )
 
@@ -201,16 +274,20 @@ class WebCrawler:
                         absolute_link = urljoin(current_url, link["href"])
                         self._queue_if_new(absolute_link)
 
-                except requests.RequestException as e:
-                    log.warning(f"[!] Network error fetching {current_url}: {e}")
+                except requests.RequestException:
+                    log.warning(
+                        "[!] Network error fetching a URL within the configured scan scope."
+                    )
                 except Exception as e:
                     if self.browser:
                         log.warning(f"[!] Browser error fetching {current_url}: {e}")
                     else:
                         raise
 
-                if self.delay_state["current"]:
-                    time.sleep(self.delay_state["current"])
+                if self.delay_state["current"] and self.transport.cancel_event.wait(
+                    self.delay_state["current"]
+                ):
+                    self.transport.raise_if_cancelled()
         finally:
             pass
 

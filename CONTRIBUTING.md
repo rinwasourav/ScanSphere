@@ -18,8 +18,8 @@ All contributors and maintainers are expected to adhere to respectful, professio
 1. Fork the repository on GitHub.
 2. Clone your fork locally:
    ```bash
-   git clone https://github.com/YOUR-USERNAME/webscanner.git
-   cd webscanner
+   git clone https://github.com/YOUR-USERNAME/ScanSphere.git
+   cd ScanSphere
    ```
 
 ### 2. Set Up Virtual Environment

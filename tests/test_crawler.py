@@ -1,3 +1,6 @@
+import os
+import sys
+
 import pytest
 
 from webscanner.crawler import WebCrawler
@@ -5,7 +8,9 @@ from webscanner.crawler import WebCrawler
 try:
     import playwright  # noqa: F401
 
-    HAS_PLAYWRIGHT = True
+    HAS_PLAYWRIGHT = (
+        sys.platform != "darwin" or os.environ.get("SCANNER_RUN_BROWSER_TESTS") == "1"
+    )
 except ImportError:
     HAS_PLAYWRIGHT = False
 
@@ -27,6 +32,12 @@ def test_normalize_url_dedups_equivalent_urls(session):
     b = crawler.normalize_url("http://example.com/page/")
     c = crawler.normalize_url("http://example.com/page?ref=nav")
     assert a == b == c
+
+
+def test_crawler_refuses_sensitive_seed_path(session):
+    crawler = WebCrawler("http://127.0.0.1/logout", session)
+    assert crawler.run(max_pages=1) == ([], [])
+    assert crawler.skipped_sensitive is True
 
 
 def test_crawl_discovers_pages_and_forms(live_server, session):

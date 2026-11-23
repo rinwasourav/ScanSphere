@@ -1,8 +1,12 @@
 """Audit phase: active and passive vulnerability checks."""
 
+import logging
 import re
+import shlex
+import statistics
 import threading
 import time
+from urllib.parse import urlsplit, urlunsplit
 
 import requests
 
@@ -21,55 +25,115 @@ from .config import (
     XSS_PAYLOAD,
     get_cvss,
 )
+from .security.transport import get_transport
+
+log = logging.getLogger("scanner")
 
 
 class VulnerabilityAnalyzer:
-    def __init__(self, session, delay_state=None, browser=None, reauth_callback=None):
+    def __init__(
+        self,
+        session,
+        delay_state=None,
+        browser=None,
+        reauth_callback=None,
+        allow_timing=False,
+    ):
         self.session = session
+        self.transport = get_transport(session)
         self.delay_state = delay_state or {"current": 0.0}
         self.browser = browser
         self.reauth_callback = reauth_callback
+        self.allow_timing = allow_timing
         self.findings = []
         self._seen_cookie_issues = set()
         self._seen_header_issues = set()
         self._lock = threading.Lock()
+        self._reauth_lock = threading.Lock()
+        self._auth_generation = 0
 
     def _generate_curl_poc(self, url, method, data):
         import urllib.parse
 
+        # Reproduction snippets must never contain the scanner's credentials.
+        safe_url_parts = urlsplit(url)
+        safe_url = urlunsplit(
+            (safe_url_parts.scheme, safe_url_parts.netloc, safe_url_parts.path, "", "")
+        )
         headers = []
-        for k, v in self.session.headers.items():
-            headers.append(f"-H '{k}: {v}'")
-        cookie_str = "; ".join([f"{c.name}={c.value}" for c in self.session.cookies])
-        if cookie_str:
-            headers.append(f"-H 'Cookie: {cookie_str}'")
-        header_str = " ".join(headers)
+        for key, value in self.session.headers.items():
+            if not any(
+                token in key.lower()
+                for token in (
+                    "authorization",
+                    "cookie",
+                    "token",
+                    "secret",
+                    "api-key",
+                    "api_key",
+                )
+            ):
+                headers.extend(["-H", f"{key}: {value}"])
+        header_args = " ".join(shlex.quote(value) for value in headers)
 
         if method.lower() == "post":
-            data_str = "&".join(
-                [
-                    f"{urllib.parse.quote(str(k))}={urllib.parse.quote(str(v))}"
-                    for k, v in data.items()
-                ]
-            )
-            return f"curl -X POST '{url}' {header_str} -d '{data_str}'"
+            safe_data = {
+                k: v
+                for k, v in data.items()
+                if not any(
+                    x in str(k).lower()
+                    for x in (
+                        "pass",
+                        "token",
+                        "secret",
+                        "cookie",
+                        "auth",
+                        "session",
+                        "csrf",
+                    )
+                )
+            }
+            data_str = urllib.parse.urlencode(safe_data)
+            return f"curl -X POST {shlex.quote(safe_url)} {header_args} --data {shlex.quote(data_str)}".strip()
         else:
             if data:
+                data = {
+                    k: v
+                    for k, v in data.items()
+                    if not any(
+                        x in str(k).lower()
+                        for x in (
+                            "pass",
+                            "token",
+                            "secret",
+                            "cookie",
+                            "auth",
+                            "session",
+                            "csrf",
+                        )
+                    )
+                }
                 query_str = "&".join(
                     [
                         f"{urllib.parse.quote(str(k))}={urllib.parse.quote(str(v))}"
                         for k, v in data.items()
                     ]
                 )
-                url_with_qs = f"{url}?{query_str}"
+                url_with_qs = f"{safe_url}?{query_str}"
             else:
-                url_with_qs = url
-            return f"curl -X GET '{url_with_qs}' {header_str}"
+                url_with_qs = safe_url
+            return f"curl -X GET {shlex.quote(url_with_qs)} {header_args}".strip()
 
     def _add_finding(self, finding):
         score, vector = get_cvss(finding["title"], finding["severity"])
         finding["cvss_score"] = score
         finding["cvss_vector"] = vector
+        finding.setdefault("confidence", "MEDIUM")
+        finding.setdefault("evidence", finding.get("description", ""))
+        finding.setdefault(
+            "methodology",
+            "Automated response comparison and signature checks; manual validation is recommended.",
+        )
         with self._lock:
             self.findings.append(finding)
 
@@ -79,36 +143,55 @@ class VulnerabilityAnalyzer:
     def _send_no_redirect(self, url, method, data):
         return self._do_request(url, method, data, False)
 
-    def _do_request(self, url, method, data, allow_redirects):
-        import logging
+    def _measure_request(self, url, method, data, timeout=(5, 10)):
+        """Measure a response without treating a connection failure as delay evidence."""
+        started = time.perf_counter()
+        try:
+            self._do_request(url, method, data, True, timeout=timeout)
+        except requests.exceptions.ConnectTimeout:
+            self.transport.raise_if_cancelled()
+            return None
+        except requests.exceptions.ReadTimeout:
+            self.transport.raise_if_cancelled()
+            return time.perf_counter() - started
+        except requests.exceptions.Timeout:
+            self.transport.raise_if_cancelled()
+            return None
+        except requests.RequestException:
+            self.transport.raise_if_cancelled()
+            return None
+        return time.perf_counter() - started
 
-        log = logging.getLogger("scanner")
-        while True:
-            if method == "post":
-                res = self.session.post(
-                    url, data=data, timeout=5, allow_redirects=allow_redirects
-                )
-            else:
-                res = self.session.get(
-                    url, params=data, timeout=5, allow_redirects=allow_redirects
-                )
-
-            if res.status_code == 429:
-                self.delay_state["current"] = max(self.delay_state["current"] * 2, 1.0)
-                log.warning(
-                    f"[!] 429 Too Many Requests. Increased delay to {self.delay_state['current']}s. Sleeping..."
-                )
-                time.sleep(self.delay_state["current"])
-                continue
-
-            if (
-                res.status_code in (401, 403)
-                or (allow_redirects and "login" in res.url.lower())
-            ) and self.reauth_callback:
-                self.reauth_callback()
-                continue
-
-            return res
+    def _do_request(self, url, method, data, allow_redirects, timeout=(5, 10)):
+        request_generation = self._auth_generation
+        is_post = method.lower() == "post"
+        res = self.transport.request(
+            method,
+            url,
+            data=data if is_post else None,
+            params=data if not is_post else None,
+            timeout=timeout,
+            allow_redirects=allow_redirects,
+        )
+        if (
+            res.status_code in (401, 403)
+            or (allow_redirects and "login" in res.url.lower())
+        ) and self.reauth_callback:
+            with self._reauth_lock:
+                if request_generation == self._auth_generation:
+                    refreshed = self.reauth_callback()
+                    if refreshed is False:
+                        return res
+                    self._auth_generation += 1
+            res = self.transport.request(
+                method,
+                url,
+                data=data if is_post else None,
+                params=data if not is_post else None,
+                timeout=timeout,
+                allow_redirects=allow_redirects,
+            )
+        return res
 
     def scan_for_sqli(self, url, method, base_data, param_name):
         """Fires unexpected syntax elements to test for SQL errors.
@@ -123,6 +206,7 @@ class VulnerabilityAnalyzer:
             try:
                 res = self._send(url, method, data_payload)
             except requests.RequestException:
+                self.transport.raise_if_cancelled()
                 continue
 
             for db_engine, patterns in SQL_SIGNATURES.items():
@@ -145,41 +229,50 @@ class VulnerabilityAnalyzer:
                         )
                         return True
 
-        # Time-based Blind SQLi check
-        try:
-            start = time.time()
-            self._send(url, method, base_data)
-            baseline_elapsed = time.time() - start
-        except requests.RequestException:
+        if not self.allow_timing:
             return False
+
+        # Time-based Blind SQLi check
+        baseline_samples = [
+            self._measure_request(url, method, base_data),
+            self._measure_request(url, method, base_data),
+        ]
+        baseline_samples = [sample for sample in baseline_samples if sample is not None]
+        if len(baseline_samples) != 2:
+            return False
+        baseline_elapsed = statistics.median(baseline_samples)
 
         for payload in SQLI_TIME_PAYLOADS:
             data_payload = dict(base_data)
             data_payload[param_name] = f"{base_data.get(param_name, '')}{payload}"
             timeout = baseline_elapsed + SQLI_SLEEP_SECONDS + 3
-            start = time.time()
-            try:
-                if method == "post":
-                    self.session.post(url, data=data_payload, timeout=timeout)
-                else:
-                    self.session.get(url, params=data_payload, timeout=timeout)
-                elapsed = time.time() - start
-            except requests.exceptions.Timeout:
-                elapsed = timeout
-            except requests.RequestException:
+            elapsed = self._measure_request(
+                url, method, data_payload, timeout=(5, timeout)
+            )
+            if elapsed is None or elapsed - baseline_elapsed < SQLI_SLEEP_SECONDS - 1:
                 continue
-
-            if elapsed - baseline_elapsed >= SQLI_SLEEP_SECONDS - 1:
+            control_elapsed = self._measure_request(url, method, base_data)
+            confirmation_elapsed = self._measure_request(
+                url, method, data_payload, timeout=(5, timeout)
+            )
+            if (
+                control_elapsed is not None
+                and confirmation_elapsed is not None
+                and elapsed - control_elapsed >= SQLI_SLEEP_SECONDS - 1
+                and confirmation_elapsed - control_elapsed >= SQLI_SLEEP_SECONDS - 1
+            ):
                 self._add_finding(
                     {
                         "title": "SQL Injection (Blind, time-based)",
                         "severity": "CRITICAL",
+                        "confidence": "HIGH",
                         "url": url,
                         "parameter": param_name,
                         "method": method.upper(),
                         "payload": payload,
                         "description": f"Injecting a {SQLI_SLEEP_SECONDS}-second sleep payload delayed the response by "
-                        f"~{elapsed - baseline_elapsed:.1f}s beyond baseline, indicating the input is evaluated in a database query.",
+                        f"~{elapsed - control_elapsed:.1f}s beyond a control response; a repeat probe showed the same delay.",
+                        "methodology": "Two control responses and repeated matching timing probes were compared; manual verification remains necessary.",
                         "remediation": "Use parameterized queries (prepared statements) or an ORM to isolate user input from SQL logic.",
                         "curl_poc": self._generate_curl_poc(url, method, data_payload),
                     }
@@ -195,6 +288,7 @@ class VulnerabilityAnalyzer:
         try:
             res = self._send(url, method, data_payload)
         except requests.RequestException:
+            self.transport.raise_if_cancelled()
             return False
 
         # 1) Check HTTP response reflection
@@ -205,8 +299,22 @@ class VulnerabilityAnalyzer:
         if self.browser:
             from urllib.parse import urlparse
 
-            page = self.browser.new_page(
-                user_agent=self.session.headers.get("User-Agent")
+            remaining_ms = int((self.transport.deadline - time.monotonic()) * 1000)
+            if remaining_ms <= 0:
+                self.transport.failures += 1
+                log.warning(
+                    "[!] Skipping browser DOM check because the scan deadline expired."
+                )
+                return False
+
+            context = self.browser.new_context(
+                user_agent=self.session.headers.get("User-Agent"),
+                service_workers="block",
+            )
+            context.route("**/*", self._guard_browser_route)
+            page = context.new_page()
+            context.on(
+                "page", lambda opened: opened.close() if opened != page else None
             )
             try:
                 cookies = [
@@ -237,15 +345,15 @@ class VulnerabilityAnalyzer:
                             for k, v in data_payload.items()
                         ]
                     )
-                    page.goto(f"{url}?{query_str}", timeout=10000)
+                    page.goto(f"{url}?{query_str}", timeout=min(10000, remaining_ms))
                 else:
                     # For POST, we don't easily trigger it via simple page.goto, but we can do a quick JS form submission if needed.
                     # For simplicity, we skip full POST DOM XSS testing or just rely on reflection.
                     pass
-            except Exception:  # noqa: BLE001, S110
-                pass
+            except Exception as exc:  # noqa: BLE001
+                log.warning("[!] Browser DOM check failed (%s).", type(exc).__name__)
             finally:
-                page.close()
+                context.close()
 
         if reflected or dom_triggered:
             self._add_finding(
@@ -264,43 +372,54 @@ class VulnerabilityAnalyzer:
             return True
         return False
 
+    def _guard_browser_route(self, route):
+        self.transport.fulfill_browser_route(route)
+
     def scan_for_command_injection(self, url, method, base_data, param_name):
         """Time-based blind OS command injection detection."""
-        try:
-            start = time.time()
-            self._send(url, method, base_data)
-            baseline_elapsed = time.time() - start
-        except requests.RequestException:
+        if not self.allow_timing:
             return False
+        baseline_samples = [
+            self._measure_request(url, method, base_data),
+            self._measure_request(url, method, base_data),
+        ]
+        baseline_samples = [sample for sample in baseline_samples if sample is not None]
+        if len(baseline_samples) != 2:
+            return False
+        baseline_elapsed = statistics.median(baseline_samples)
 
         for payload in CMDI_PAYLOADS:
             data_payload = dict(base_data)
             data_payload[param_name] = f"{base_data.get(param_name, '')}{payload}"
             timeout = baseline_elapsed + CMDI_SLEEP_SECONDS + 3
-            start = time.time()
-            try:
-                if method == "post":
-                    self.session.post(url, data=data_payload, timeout=timeout)
-                else:
-                    self.session.get(url, params=data_payload, timeout=timeout)
-                elapsed = time.time() - start
-            except requests.exceptions.Timeout:
-                elapsed = timeout
-            except requests.RequestException:
+            elapsed = self._measure_request(
+                url, method, data_payload, timeout=(5, timeout)
+            )
+            if elapsed is None or elapsed - baseline_elapsed < CMDI_SLEEP_SECONDS - 1:
                 continue
-
-            if elapsed - baseline_elapsed >= CMDI_SLEEP_SECONDS - 1:
+            control_elapsed = self._measure_request(url, method, base_data)
+            confirmation_elapsed = self._measure_request(
+                url, method, data_payload, timeout=(5, timeout)
+            )
+            if (
+                control_elapsed is not None
+                and confirmation_elapsed is not None
+                and elapsed - control_elapsed >= CMDI_SLEEP_SECONDS - 1
+                and confirmation_elapsed - control_elapsed >= CMDI_SLEEP_SECONDS - 1
+            ):
                 self._add_finding(
                     {
                         "title": "OS Command Injection (Blind, time-based)",
                         "severity": "CRITICAL",
+                        "confidence": "HIGH",
                         "url": url,
                         "parameter": param_name,
                         "method": method.upper(),
                         "payload": payload,
                         "description": f"Injecting a {CMDI_SLEEP_SECONDS}-second sleep payload delayed the response by "
-                        f"~{elapsed - baseline_elapsed:.1f}s beyond baseline, indicating the input reaches "
+                        f"~{elapsed - control_elapsed:.1f}s beyond a control response; a repeat probe showed the same delay, indicating the input reaches "
                         "a shell/exec context on the server.",
+                        "methodology": "Two control responses and repeated matching timing probes were compared; manual verification remains necessary.",
                         "remediation": "Never pass user input to a shell/exec call. Use language-native APIs "
                         "(e.g. subprocess with a list of args and shell=False) or a strict allow-list "
                         "of permitted values instead.",
@@ -319,6 +438,7 @@ class VulnerabilityAnalyzer:
             try:
                 res = self._send_no_redirect(url, method, data_payload)
             except requests.RequestException:
+                self.transport.raise_if_cancelled()
                 continue
 
             location = res.headers.get("Location", "")
@@ -361,6 +481,7 @@ class VulnerabilityAnalyzer:
             try:
                 res = self._send(url, method, data_payload)
             except requests.RequestException:
+                self.transport.raise_if_cancelled()
                 continue
 
             if LFI_SIGNATURE.search(res.text):
@@ -385,8 +506,9 @@ class VulnerabilityAnalyzer:
     def scan_page(self, url):
         """Runs passive checks (cookie flags + security headers) against a page."""
         try:
-            res = self.session.get(url, timeout=5)
+            res = self._do_request(url, "get", None, True)
         except requests.RequestException:
+            self.transport.raise_if_cancelled()
             return
         self._check_cookie_flags(url, res)
         self._check_security_headers(url, res)

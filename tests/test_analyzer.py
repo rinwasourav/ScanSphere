@@ -10,7 +10,7 @@ def test_sqli_detected_on_vulnerable_endpoint(live_server, session):
 
 
 def test_sqli_no_false_positive_on_clean_field(live_server, session):
-    analyzer = VulnerabilityAnalyzer(session)
+    analyzer = VulnerabilityAnalyzer(session, allow_timing=True)
     # /login's username field doesn't reach a SQL query in the fixture app
     found = analyzer.scan_for_sqli(
         live_server + "/login",
@@ -31,17 +31,18 @@ def test_xss_detected_on_reflected_endpoint(live_server, session):
 
 
 def test_command_injection_detected_on_vulnerable_endpoint(live_server, session):
-    analyzer = VulnerabilityAnalyzer(session)
+    analyzer = VulnerabilityAnalyzer(session, allow_timing=True)
     found = analyzer.scan_for_command_injection(
         live_server + "/vulnerabilities/exec.php", "get", {"ip": "127.0.0.1"}, "ip"
     )
     assert found is True
     assert analyzer.findings[0]["title"] == "OS Command Injection (Blind, time-based)"
     assert analyzer.findings[0]["severity"] == "CRITICAL"
+    assert analyzer.findings[0]["confidence"] == "HIGH"
 
 
 def test_command_injection_no_false_positive_on_clean_field(live_server, session):
-    analyzer = VulnerabilityAnalyzer(session)
+    analyzer = VulnerabilityAnalyzer(session, allow_timing=True)
     found = analyzer.scan_for_command_injection(
         live_server + "/search", "get", {"q": "test"}, "q"
     )

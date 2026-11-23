@@ -1,10 +1,12 @@
 import csv
 import json
+import stat
 
 from webscanner.report import (
     generate_csv_report,
     generate_html_report,
     generate_json_report,
+    generate_sarif_report,
 )
 
 SAMPLE_FINDINGS = [
@@ -93,3 +95,42 @@ def test_csv_report_structure(tmp_path):
     assert rows[0]["severity"] == "CRITICAL"  # sorted first
     assert rows[0]["cvss_score"] == "9.8"
     assert "title" in rows[0] and "remediation" in rows[0]
+
+
+def test_reports_redact_credentials_and_session_tokens(tmp_path):
+    finding = dict(
+        SAMPLE_FINDINGS[0],
+        curl_poc="curl -H 'Cookie: sessionid=abc123' -H 'Authorization: Bearer xyz'",
+    )
+    output = tmp_path / "report.json"
+    generate_json_report(
+        [finding], "http://example.com", 1, str(output), scan_status="partial"
+    )
+    content = output.read_text()
+    assert "abc123" not in content
+    assert "xyz" not in content
+    assert "[REDACTED]" in content
+    assert json.loads(content)["scan_status"] == "partial"
+
+
+def test_sarif_report_has_standard_version_and_cwe_rule(tmp_path):
+    output = tmp_path / "report.sarif.json"
+    generate_sarif_report(SAMPLE_FINDINGS, "https://example.com", 2, str(output))
+    data = json.loads(output.read_text())
+    assert data["version"] == "2.1.0"
+    assert data["runs"][0]["results"][0]["ruleId"] == "CWE-89"
+
+
+def test_csv_report_prevents_formula_injection(tmp_path):
+    output = tmp_path / "report.csv"
+    finding = dict(SAMPLE_FINDINGS[0], title='=HYPERLINK("https://bad.test")')
+    generate_csv_report([finding], "https://example.com", 1, str(output))
+    with open(output, newline="", encoding="utf-8") as report:
+        rows = list(csv.DictReader(report))
+    assert rows[0]["title"].startswith("'=")
+
+
+def test_report_file_is_owner_only(tmp_path):
+    output = tmp_path / "private.json"
+    generate_json_report([], "https://example.com", 1, str(output))
+    assert stat.S_IMODE(output.stat().st_mode) == 0o600

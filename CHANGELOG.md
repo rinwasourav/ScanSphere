@@ -5,6 +5,18 @@ All notable changes to **WebScanner** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Security
+- Added a shared bounded HTTP transport with URL validation, manually checked redirects, retry limits, a scan request budget, a deadline, and response size limits.
+- Blocked private/special-use addresses by default and added explicit internal host allowlisting.
+- Made passive Safe scanning the default and required confirmation for Aggressive timing probes.
+- Removed authentication material from generated cURL examples and added report redaction.
+- Added JSON/CSV/SARIF report metadata, confidence fields, and CWE mappings.
+
+### Added
+- Added SARIF output, Docker packaging, installation/security documentation, and pinned CI actions with lint, type, security, dependency, and coverage checks.
+
 ## [2.0.0] - 2026-08-24
 
 ### Added

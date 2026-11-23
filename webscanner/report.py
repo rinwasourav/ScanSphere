@@ -4,22 +4,61 @@ import csv
 import html
 import json
 import logging
+import os
 from datetime import datetime, timezone
+
+from .security.redaction import redact_url, redact_value
 
 log = logging.getLogger("scanner")
 
 SEVERITY_ORDER = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3}
+SARIF_LEVEL = {"CRITICAL": "error", "HIGH": "error", "MEDIUM": "warning", "LOW": "note"}
+CWE_BY_TITLE = {
+    "SQL Injection (SQLi)": "CWE-89",
+    "SQL Injection (Blind, time-based)": "CWE-89",
+    "OS Command Injection (Blind, time-based)": "CWE-78",
+    "Local File Inclusion / Path Traversal": "CWE-22",
+    "Reflected Cross-Site Scripting (XSS)": "CWE-79",
+    "Open Redirect": "CWE-601",
+}
+
+
+def _report_findings(findings):
+    safe_findings = redact_value(findings)
+    for finding in safe_findings:
+        if finding.get("title") in CWE_BY_TITLE:
+            finding.setdefault("cwe", CWE_BY_TITLE[finding["title"]])
+    return _sorted_findings(safe_findings)
+
+
+def _open_report(path, *, newline=None):
+    """Open a report with owner-only permissions and refuse symlink targets."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    descriptor = os.open(path, flags, 0o600)
+    if hasattr(os, "fchmod"):
+        os.fchmod(descriptor, 0o600)
+    return os.fdopen(descriptor, "w", encoding="utf-8", newline=newline)
 
 
 def _sorted_findings(findings):
     return sorted(findings, key=lambda f: SEVERITY_ORDER.get(f["severity"], 99))
 
 
-def build_summary(findings, target_url, total_pages):
-    findings = _sorted_findings(findings)
+def build_summary(findings, target_url, total_pages, scan_status="completed"):
+    findings = _report_findings(findings)
     return {
-        "target": target_url,
+        "target": redact_url(target_url),
         "scan_completed_utc": datetime.now(timezone.utc).isoformat(),
+        "scan_status": scan_status,
+        "executive_summary": (
+            f"Scanned {total_pages} page(s) and reported {len(findings)} finding(s). "
+            "Automated findings should be manually validated before remediation decisions."
+        ),
+        "limitations": [
+            "Coverage is limited to pages and form fields discovered during this scan.",
+            "Automated detection can produce false positives and false negatives.",
+        ],
         "pages_crawled": total_pages,
         "counts": {
             "critical": sum(1 for f in findings if f["severity"] == "CRITICAL"),
@@ -31,17 +70,21 @@ def build_summary(findings, target_url, total_pages):
     }
 
 
-def generate_json_report(findings, target_url, total_pages, output_file):
+def generate_json_report(
+    findings, target_url, total_pages, output_file, scan_status="completed"
+):
     """Machine-readable report intended for CI pipelines or further tooling."""
-    summary = build_summary(findings, target_url, total_pages)
-    with open(output_file, "w", encoding="utf-8") as f:
+    summary = build_summary(findings, target_url, total_pages, scan_status)
+    with _open_report(output_file) as f:
         json.dump(summary, f, indent=2)
     log.info(f"[+] JSON report written to '{output_file}'.")
 
 
-def generate_csv_report(findings, target_url, total_pages, output_file):
+def generate_csv_report(
+    findings, target_url, total_pages, output_file, scan_status="completed"
+):
     """Flat CSV — one row per finding, convenient for spreadsheets/triage."""
-    findings = _sorted_findings(findings)
+    findings = _sorted_findings(redact_value(findings))
     fieldnames = [
         "title",
         "severity",
@@ -54,20 +97,37 @@ def generate_csv_report(findings, target_url, total_pages, output_file):
         "description",
         "remediation",
         "curl_poc",
+        "confidence",
+        "evidence",
+        "methodology",
+        "cwe",
+        "scan_status",
     ]
-    with open(output_file, "w", newline="", encoding="utf-8") as f:
+    with _open_report(output_file, newline="") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
         for finding in findings:
-            writer.writerow({k: finding.get(k, "") for k in fieldnames})
+            row = {k: finding.get(k, "") for k in fieldnames}
+            row["scan_status"] = scan_status
+            # Prevent spreadsheet formula execution when a scanned value starts with a formula marker.
+            row = {
+                k: ("'" + v if isinstance(v, str) and v[:1] in "=+-@\t\r" else v)
+                for k, v in row.items()
+            }
+            writer.writerow(row)
     log.info(f"[+] CSV report written to '{output_file}' ({len(findings)} row(s)).")
 
 
 def generate_html_report(
-    findings, target_url, total_pages, output_file="scan_report.html"
+    findings,
+    target_url,
+    total_pages,
+    output_file="scan_report.html",
+    scan_status="completed",
 ):
     """Compiles findings and statistics into a clean, modern HTML layout."""
-    findings = _sorted_findings(findings)
+    findings = _report_findings(findings)
+    target_url = redact_url(target_url)
     critical_count = sum(1 for f in findings if f["severity"] == "CRITICAL")
     high_count = sum(1 for f in findings if f["severity"] == "HIGH")
     medium_count = sum(1 for f in findings if f["severity"] == "MEDIUM")
@@ -118,6 +178,8 @@ def generate_html_report(
             <h1>Application Security Assessment Report</h1>
             <p>Target: <strong>{esc(target_url)}</strong></p>
             <p>Scan completed: {esc(scan_time)}</p>
+            <p>Scan status: <strong>{esc(scan_status.upper())}</strong></p>
+            {"<p><strong>Warning:</strong> Coverage may be incomplete because a sensitive path was skipped, a request failed, or authentication was unverified.</p>" if scan_status != "completed" else ""}
         </div>
 
         <div class="summary-dashboard">
@@ -144,6 +206,7 @@ def generate_html_report(
                     <p class="meta-line"><b>Affected Endpoint:</b> <code>{esc(vuln["url"])}</code></p>
                     <p class="meta-line"><b>HTTP Method:</b> <code>{esc(vuln["method"])}</code> | <b>Parameter:</b> <code>{esc(vuln["parameter"])}</code></p>
                     <p class="meta-line"><b>Verification Payload:</b> <code>{esc(vuln["payload"])}</code></p>
+                    <p class="meta-line"><b>Confidence:</b> <code>{esc(vuln.get("confidence", "MEDIUM"))}</code></p>
 
                     <div class="detail-block">
                         <h4>Reproduction (cURL)</h4>
@@ -169,8 +232,74 @@ def generate_html_report(
 </body>
 </html>
 """
-    with open(output_file, "w", encoding="utf-8") as f:
+    with _open_report(output_file) as f:
         f.write(html_template)
     log.info(
         f"[+] HTML report written to '{output_file}' ({len(findings)} finding(s))."
     )
+
+
+def generate_sarif_report(
+    findings, target_url, total_pages, output_file, scan_status="completed"
+):
+    """Write findings in SARIF 2.1.0 format for code-scanning ingestion."""
+    findings = _report_findings(findings)
+    rules = {}
+    results = []
+    for finding in findings:
+        title = finding.get("title", "Security finding")
+        rule_id = CWE_BY_TITLE.get(title, "SCANNER-GENERAL")
+        rules.setdefault(
+            rule_id,
+            {
+                "id": rule_id,
+                "name": title,
+                "shortDescription": {"text": title},
+                "help": {
+                    "text": finding.get(
+                        "remediation", "Review and remediate the finding."
+                    )
+                },
+            },
+        )
+        results.append(
+            {
+                "ruleId": rule_id,
+                "level": SARIF_LEVEL.get(finding.get("severity", "LOW"), "note"),
+                "message": {"text": finding.get("description", title)},
+                "locations": [
+                    {
+                        "physicalLocation": {
+                            "artifactLocation": {"uri": finding.get("url", target_url)}
+                        }
+                    }
+                ],
+                "properties": {
+                    "severity": finding.get("severity", "LOW"),
+                    "confidence": finding.get("confidence", "MEDIUM"),
+                    "evidence": finding.get("evidence", ""),
+                    "methodology": finding.get("methodology", ""),
+                    "parameter": finding.get("parameter", ""),
+                },
+            }
+        )
+    sarif = {
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [
+            {
+                "tool": {
+                    "driver": {"name": "ScanSphere", "rules": list(rules.values())}
+                },
+                "results": results,
+                "properties": {
+                    "target": redact_url(target_url),
+                    "pagesCrawled": total_pages,
+                    "status": scan_status,
+                },
+            }
+        ],
+    }
+    with _open_report(output_file) as report_file:
+        json.dump(sarif, report_file, indent=2)
+    log.info("[+] SARIF report written to '%s'.", output_file)
