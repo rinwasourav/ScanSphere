@@ -1,24 +1,29 @@
 #!/usr/bin/env python3
-"""Example: Using WebScanner as a Python library programmatically."""
+"""Example: Using ScanSphere (webscanner) as a Python library programmatically."""
 
 import requests
-
 from webscanner.analyzer import VulnerabilityAnalyzer
 from webscanner.crawler import WebCrawler
 from webscanner.report import generate_json_report
+from webscanner.scope import ScopePolicy
 
 
-def run_custom_audit(target_url):
+def run_custom_audit(target_url, *, allow_private_ips=False):
     print(f"[*] Starting audit for: {target_url}")
     session = requests.Session()
+    session.trust_env = False
+    policy = ScopePolicy.from_target(target_url, allow_private_ips=allow_private_ips)
 
     # 1. Initialize Crawler
-    crawler = WebCrawler(target_url, session)
+    crawler = WebCrawler(target_url, session, scope_policy=policy)
     discovered_pages, discovered_forms = crawler.run(max_pages=10)
-    print(f"[*] Found {len(discovered_pages)} pages and {len(discovered_forms)} forms.")
+    print(
+        f"[*] Found {len(discovered_pages)} pages, "
+        f"{len(crawler.discovered_endpoints)} endpoints, and {len(discovered_forms)} forms."
+    )
 
     # 2. Initialize Vulnerability Analyzer
-    analyzer = VulnerabilityAnalyzer(session)
+    analyzer = VulnerabilityAnalyzer(session, scope_policy=policy)
 
     # 3. Scan discovered pages for headers & cookie issues
     for page_url in discovered_pages:
@@ -34,4 +39,5 @@ def run_custom_audit(target_url):
 
 
 if __name__ == "__main__":
-    run_custom_audit("http://127.0.0.1:5000")
+    # Explicitly opt in to loopback for local test targets only.
+    run_custom_audit("http://127.0.0.1:5000", allow_private_ips=True)

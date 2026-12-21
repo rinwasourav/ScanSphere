@@ -80,7 +80,7 @@ SECURITY_HEADERS = {
     "Referrer-Policy": "Controls how much referrer information is leaked to other origins.",
 }
 
-DEFAULT_USER_AGENT = "WebScanner/2.0 (+authorized-security-testing)"
+DEFAULT_USER_AGENT = "ScanSphere/2.1 (+authorized-security-testing)"
 
 # Approximate representative CVSS v3.1 base scores per finding type. These
 # describe a *typical* instance of that vulnerability class, not a

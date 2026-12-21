@@ -27,5 +27,6 @@ We will acknowledge receipt within 48 hours and provide periodic updates on patc
 
 | Version | Supported          |
 | ------- | ------------------ |
+| 2.1.x   | :white_check_mark: |
 | 2.0.x   | :white_check_mark: |
 | < 2.0.0 | :x:                |

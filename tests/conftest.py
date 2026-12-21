@@ -16,6 +16,7 @@ import requests
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from test_target import app as flask_app
+from webscanner.scope import ScopePolicy
 
 
 def _free_port():
@@ -58,3 +59,9 @@ def session():
     """A fresh requests.Session per test so cookie state doesn't leak
     between tests."""
     return requests.Session()
+
+
+@pytest.fixture
+def local_scope_policy(live_server):
+    """Explicit opt-in ScopePolicy permitting the loopback test server."""
+    return ScopePolicy.from_target(live_server, allow_private_ips=True)
