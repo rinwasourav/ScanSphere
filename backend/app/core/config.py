@@ -1,0 +1,64 @@
+"""Application settings loaded from environment variables."""
+
+from __future__ import annotations
+
+import secrets
+from functools import lru_cache
+from typing import Literal
+
+from pydantic import Field, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_prefix="SCANSPHERE_",
+        case_sensitive=False,
+        extra="ignore",
+    )
+
+    app_name: str = "ScanSphere Control Plane"
+    api_v1_prefix: str = "/api/v1"
+    environment: Literal["development", "staging", "production", "test"] = "development"
+    deployment_mode: Literal["cloud", "self_hosted"] = "cloud"
+    debug: bool = False
+
+    # PostgreSQL in staging/production; SQLite permitted for local dev/tests.
+    database_url: str = "sqlite:///./scansphere_dev.db"
+
+    # Signing secret for short-lived JWT access tokens.
+    secret_key: str = Field(default_factory=lambda: secrets.token_urlsafe(48))
+    jwt_algorithm: str = "HS256"
+    access_token_expire_minutes: int = 15
+    refresh_token_expire_days: int = 14
+
+    # Progressive login lockout policy.
+    max_failed_login_attempts: int = 5
+    account_lockout_minutes: int = 15
+
+    # Target SSRF policy: cloud mode blocks private/loopback targets by default.
+    allow_private_targets: bool = False
+
+    # Allowed browser origins (comma-separated in env or JSON list).
+    cors_origins: list[str] = Field(default_factory=lambda: ["http://localhost:3000"])
+
+    @model_validator(mode="after")
+    def validate_production_settings(self) -> Settings:
+        if self.environment == "production":
+            if self.debug:
+                raise ValueError("DEBUG must be False in production.")
+            if len(self.secret_key) < 32:
+                raise ValueError("SCANSPHERE_SECRET_KEY must be at least 32 characters in production.")
+            if self.database_url.startswith("sqlite"):
+                raise ValueError("Production deployments must use PostgreSQL, not SQLite.")
+        if self.deployment_mode == "cloud" and self.allow_private_targets:
+            raise ValueError(
+                "SCANSPHERE_ALLOW_PRIVATE_TARGETS cannot be enabled when deployment_mode='cloud'."
+            )
+        return self
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()

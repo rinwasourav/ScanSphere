@@ -2,6 +2,7 @@
 """Example: Using ScanSphere (webscanner) as a Python library programmatically."""
 
 import requests
+
 from webscanner.analyzer import VulnerabilityAnalyzer
 from webscanner.crawler import WebCrawler
 from webscanner.report import generate_json_report

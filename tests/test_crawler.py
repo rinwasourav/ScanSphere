@@ -1,4 +1,5 @@
 import pytest
+
 from webscanner.crawler import WebCrawler
 
 try:

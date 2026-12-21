@@ -12,6 +12,7 @@ import pytest
 import requests
 from bs4 import BeautifulSoup
 from requests import Response
+
 from webscanner.analyzer import VulnerabilityAnalyzer
 from webscanner.auth import AuthenticationError, apply_raw_cookies, perform_login
 from webscanner.cli import parse_args, validate_cli_options

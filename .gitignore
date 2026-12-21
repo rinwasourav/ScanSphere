@@ -32,3 +32,9 @@ coverage.xml
 scan_report.*
 *.pdf
 generate_pdf.py
+
+# Local secrets and SQLite dev databases
+.env
+*.db
+*.sqlite
+*.sqlite3
