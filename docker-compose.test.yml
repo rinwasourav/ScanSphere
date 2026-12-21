@@ -1,8 +1,11 @@
-# Isolated PostgreSQL 16 environment for Phase 1.2 integration testing.
+# Isolated PostgreSQL 16 + Redis 7 environment for Phase 1.2 & Phase 2 integration testing.
 # Usage:
 #   docker compose -f docker-compose.test.yml up -d --wait
 #   SCANSPHERE_TEST_DATABASE_URL=postgresql+psycopg://scansphere:scansphere_test@localhost:5433/scansphere_test \
-#     SCANSPHERE_REQUIRE_POSTGRES=1 pytest -v tests/test_postgres_integration.py
+#     SCANSPHERE_REQUIRE_POSTGRES=1 \
+#     SCANSPHERE_TEST_REDIS_URL=redis://127.0.0.1:6380/0 \
+#     SCANSPHERE_REQUIRE_REDIS=1 \
+#     pytest -v tests/test_postgres_integration.py tests/test_redis_integration.py
 #   docker compose -f docker-compose.test.yml down -v
 
 services:
@@ -19,6 +22,18 @@ services:
       - /var/lib/postgresql/data
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U scansphere -d scansphere_test"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+  redis-test:
+    image: redis:7-alpine
+    container_name: scansphere-redis-test
+    ports:
+      - "127.0.0.1:6380:6379"
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
       interval: 2s
       timeout: 3s
       retries: 15

@@ -36,6 +36,19 @@ class Settings(BaseSettings):
 
     # PostgreSQL in staging/production; SQLite permitted for local dev/tests.
     database_url: str = "sqlite:///./scansphere_dev.db"
+    # Optional least-privilege DB URL dedicated to isolated scanning workers.
+    worker_database_url: str | None = None
+
+    # Redis broker/result backend for Celery scan orchestration.
+    redis_url: str = "redis://127.0.0.1:6379/0"
+    celery_task_soft_time_limit: int = 900
+    celery_task_time_limit: int = 960
+    scan_default_max_retries: int = 2
+    scan_max_allowed_pages: int = 100
+    scan_max_allowed_requests: int = 2000
+    scan_max_allowed_duration: int = 1800
+    scan_max_allowed_threads: int = 10
+    scan_min_request_delay: float = 0.1
 
     # Signing secret for short-lived JWT access tokens.
     # In production, SCANSPHERE_SECRET_KEY MUST be explicitly supplied.

@@ -70,10 +70,21 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     env:
       SCANSPHERE_DATABASE_URL: postgresql+psycopg://scansphere:scansphere_test@localhost:5432/scansphere_test
       SCANSPHERE_TEST_DATABASE_URL: postgresql+psycopg://scansphere:scansphere_test@localhost:5432/scansphere_test
       SCANSPHERE_REQUIRE_POSTGRES: "1"
+      SCANSPHERE_TEST_REDIS_URL: redis://127.0.0.1:6379/0
+      SCANSPHERE_REQUIRE_REDIS: "1"
 
     steps:
       - uses: actions/checkout@v4
@@ -96,6 +107,6 @@ jobs:
           alembic downgrade base
           alembic upgrade head
 
-      - name: Run PostgreSQL integration test suite
+      - name: Run PostgreSQL and Redis integration test suites
         run: |
-          pytest -v tests/test_postgres_integration.py
+          pytest -v tests/test_postgres_integration.py tests/test_redis_integration.py

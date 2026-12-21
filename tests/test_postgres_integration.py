@@ -175,6 +175,10 @@ def test_postgres_alembic_upgrade_downgrade_and_data_preservation(pg_url: str):
         "targets",
         "authorizations",
         "audit_logs",
+        "scans",
+        "scan_jobs",
+        "findings",
+        "evidence",
     }
 
     # 1. Initial migration 0001 and seed existing rows.

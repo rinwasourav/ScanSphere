@@ -10,4 +10,6 @@ dnspython>=2.9.2
 argon2-cffi>=23.1
 PyJWT>=2.15.0
 psycopg[binary]>=3.2
+celery>=5.4
+redis>=5.2
 python-dotenv>=1.0
