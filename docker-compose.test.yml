@@ -1,0 +1,24 @@
+# Isolated PostgreSQL 16 environment for Phase 1.2 integration testing.
+# Usage:
+#   docker compose -f docker-compose.test.yml up -d --wait
+#   SCANSPHERE_TEST_DATABASE_URL=postgresql+psycopg://scansphere:scansphere_test@localhost:5433/scansphere_test \
+#     SCANSPHERE_REQUIRE_POSTGRES=1 pytest -v tests/test_postgres_integration.py
+#   docker compose -f docker-compose.test.yml down -v
+
+services:
+  postgres-test:
+    image: postgres:16-alpine
+    container_name: scansphere-postgres-test
+    environment:
+      POSTGRES_DB: scansphere_test
+      POSTGRES_USER: scansphere
+      POSTGRES_PASSWORD: scansphere_test
+    ports:
+      - "127.0.0.1:5433:5432"
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U scansphere -d scansphere_test"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
