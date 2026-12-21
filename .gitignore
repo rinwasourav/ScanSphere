@@ -38,3 +38,12 @@ generate_pdf.py
 *.db
 *.sqlite
 *.sqlite3
+
+# Frontend build & dependencies
+frontend/node_modules/
+frontend/.next/
+frontend/out/
+frontend/playwright-report/
+frontend/test-results/
+frontend/.env.local
+frontend/.env.*.local

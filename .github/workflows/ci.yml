@@ -138,3 +138,34 @@ jobs:
               test ! -e /var/run/docker.sock
               python -c "import webscanner, celery, redis; from app.workers.celery_app import celery_app; assert celery_app.conf.task_serializer == \"json\"; print(\"WORKER_VERIFY_OK\")"
             '
+
+  frontend:
+    name: Frontend Lint, Typecheck, Tests & Build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install dependencies
+        run: npm install --legacy-peer-deps --no-audit --no-fund
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Unit & component tests
+        run: npm test
+
+      - name: Production build
+        run: npm run build
+
