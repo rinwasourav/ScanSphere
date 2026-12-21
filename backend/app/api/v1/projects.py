@@ -10,8 +10,8 @@ from ...core.permissions import (
     ADMIN_ROLES,
     READ_ROLES,
     WRITE_ROLES,
-    get_current_user,
     get_org_membership,
+    require_verified_user,
     user_org_ids,
 )
 from ...database.session import get_db
@@ -32,7 +32,7 @@ def create_project(
     payload: ProjectCreate,
     request: Request,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_verified_user),
 ) -> ProjectOut:
     get_org_membership(db, current_user, payload.organization_id, allowed_roles=WRITE_ROLES)
     project = Project(
@@ -64,7 +64,7 @@ def list_projects(
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_verified_user),
 ) -> list[ProjectOut]:
     if organization_id is not None:
         get_org_membership(db, current_user, organization_id, allowed_roles=READ_ROLES)
@@ -87,7 +87,7 @@ def list_projects(
 def get_project(
     project_id: str,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_verified_user),
 ) -> ProjectOut:
     project = db.get(Project, project_id)
     if project is None:
@@ -102,7 +102,7 @@ def update_project(
     payload: ProjectUpdate,
     request: Request,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_verified_user),
 ) -> ProjectOut:
     project = db.get(Project, project_id)
     if project is None:
@@ -134,7 +134,7 @@ def delete_project(
     project_id: str,
     request: Request,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_verified_user),
 ) -> Response:
     project = db.get(Project, project_id)
     if project is None:

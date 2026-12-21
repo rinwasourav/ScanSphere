@@ -10,10 +10,12 @@ from app.database.base import Base
 from app.models import (  # noqa: F401
     AuditLog,
     AuthorizationRecord,
+    EmailVerificationToken,
     Membership,
     Organization,
     Project,
     RefreshSession,
+    RevokedAccessToken,
     Target,
     User,
 )

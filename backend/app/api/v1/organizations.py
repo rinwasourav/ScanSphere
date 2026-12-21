@@ -13,8 +13,8 @@ from ...core.permissions import (
     ADMIN_ROLES,
     READ_ROLES,
     Role,
-    get_current_user,
     get_org_membership,
+    require_verified_user,
 )
 from ...database.session import get_db
 from ...models.audit import AuditLog
@@ -47,7 +47,7 @@ def create_organization(
     payload: OrganizationCreate,
     request: Request,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_verified_user),
 ) -> OrganizationOut:
     org = Organization(name=payload.name.strip(), slug=_slugify(payload.name))
     db.add(org)
@@ -77,7 +77,7 @@ def create_organization(
 @router.get("", response_model=list[OrganizationOut])
 def list_organizations(
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_verified_user),
 ) -> list[OrganizationOut]:
     if current_user.is_super_admin:
         orgs = db.scalars(select(Organization).order_by(Organization.created_at.desc())).all()
@@ -95,7 +95,7 @@ def list_organizations(
 def list_members(
     organization_id: str,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_verified_user),
 ) -> list[MembershipOut]:
     get_org_membership(db, current_user, organization_id, allowed_roles=READ_ROLES)
     rows = db.execute(
@@ -128,7 +128,7 @@ def add_member(
     payload: MembershipAddRequest,
     request: Request,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_verified_user),
 ) -> MembershipOut:
     get_org_membership(db, current_user, organization_id, allowed_roles=ADMIN_ROLES)
     if payload.role == Role.SUPER_ADMIN and not current_user.is_super_admin:
@@ -194,7 +194,7 @@ def update_member_role(
     payload: MembershipUpdateRequest,
     request: Request,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_verified_user),
 ) -> MembershipOut:
     get_org_membership(db, current_user, organization_id, allowed_roles=ADMIN_ROLES)
     if payload.role == Role.SUPER_ADMIN and not current_user.is_super_admin:
@@ -248,7 +248,7 @@ def list_audit_logs(
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_verified_user),
 ) -> list[AuditLogOut]:
     get_org_membership(db, current_user, organization_id, allowed_roles=ADMIN_ROLES)
     rows = db.scalars(

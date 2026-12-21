@@ -9,6 +9,16 @@ from typing import Literal
 from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+_PLACEHOLDER_MARKERS = (
+    "change_me",
+    "changeme",
+    "replace_me",
+    "your-secret",
+    "example",
+    "placeholder",
+    "default-secret",
+)
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
@@ -28,14 +38,22 @@ class Settings(BaseSettings):
     database_url: str = "sqlite:///./scansphere_dev.db"
 
     # Signing secret for short-lived JWT access tokens.
+    # In production, SCANSPHERE_SECRET_KEY MUST be explicitly supplied.
     secret_key: str = Field(default_factory=lambda: secrets.token_urlsafe(48))
     jwt_algorithm: str = "HS256"
     access_token_expire_minutes: int = 15
     refresh_token_expire_days: int = 14
+    email_verification_expire_hours: int = 24
+    frontend_base_url: str = "http://localhost:3000"
 
-    # Progressive login lockout policy.
+    # Progressive login lockout & rate-limiting policy.
     max_failed_login_attempts: int = 5
     account_lockout_minutes: int = 15
+    login_rate_limit_per_ip: int = 20
+    login_rate_limit_per_email: int = 10
+    login_rate_limit_window_seconds: int = 60
+    verification_rate_limit_per_ip: int = 10
+    verification_rate_limit_window_seconds: int = 60
 
     # Target SSRF policy: cloud mode blocks private/loopback targets by default.
     allow_private_targets: bool = False
@@ -48,8 +66,17 @@ class Settings(BaseSettings):
         if self.environment == "production":
             if self.debug:
                 raise ValueError("DEBUG must be False in production.")
-            if len(self.secret_key) < 32:
-                raise ValueError("SCANSPHERE_SECRET_KEY must be at least 32 characters in production.")
+            if "secret_key" not in self.model_fields_set:
+                raise ValueError(
+                    "SCANSPHERE_SECRET_KEY must be explicitly configured in production."
+                )
+            lowered = self.secret_key.strip().lower()
+            if len(self.secret_key.strip()) < 32 or any(
+                marker in lowered for marker in _PLACEHOLDER_MARKERS
+            ):
+                raise ValueError(
+                    "SCANSPHERE_SECRET_KEY must be a non-placeholder secret of at least 32 characters in production."
+                )
             if self.database_url.startswith("sqlite"):
                 raise ValueError("Production deployments must use PostgreSQL, not SQLite.")
         if self.deployment_mode == "cloud" and self.allow_private_targets:

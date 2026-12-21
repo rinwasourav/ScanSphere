@@ -1,4 +1,4 @@
-"""Authorized target and written-permission record endpoints."""
+"""Authorized target, ownership verification, scan-readiness, and written-permission endpoints."""
 
 from __future__ import annotations
 
@@ -16,8 +16,8 @@ from ...core.permissions import (
     ADMIN_ROLES,
     READ_ROLES,
     WRITE_ROLES,
-    get_current_user,
     get_org_membership,
+    require_verified_user,
     user_org_ids,
 )
 from ...core.security import generate_verification_token, utcnow
@@ -27,26 +27,34 @@ from ...models.user import User
 from ...schemas.project import (
     AuthorizationCreate,
     AuthorizationOut,
+    ScanReadinessOut,
     TargetCreate,
     TargetOut,
+    TargetVerificationOut,
     VerificationChallengeOut,
 )
 from ...services.audit import record_audit_event
+from ...services.target_verification import (
+    CHALLENGE_DNS_PREFIX,
+    CHALLENGE_HTTP_PATH,
+    evaluate_scan_eligibility,
+    get_target_verifier,
+)
 
 router = APIRouter(prefix="/targets", tags=["targets"])
 
 
 def _client_ip(request: Request) -> str:
-    return request.client.host if request.client else ""
+    return request.client.host if request.client else "unknown"
 
 
 def _build_challenge(target: Target) -> VerificationChallengeOut:
     return VerificationChallengeOut(
         method=target.verification_method,
         token=target.verification_token,
-        dns_record_name=f"_scansphere-verify.{target.hostname}",
+        dns_record_name=f"{CHALLENGE_DNS_PREFIX}.{target.hostname}",
         dns_record_value=target.verification_token,
-        http_file_path="/.well-known/scansphere-verify.txt",
+        http_file_path=CHALLENGE_HTTP_PATH,
         http_file_content=target.verification_token,
     )
 
@@ -63,7 +71,7 @@ def create_target(
     payload: TargetCreate,
     request: Request,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_verified_user),
     settings: Settings = Depends(get_settings),
 ) -> TargetOut:
     project = db.get(Project, payload.project_id)
@@ -71,7 +79,6 @@ def create_target(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found.")
     get_org_membership(db, current_user, project.organization_id, allowed_roles=WRITE_ROLES)
 
-    # Reuse hardened Phase 0 ScopePolicy so SSRF/private/invalid URLs are rejected at intake.
     try:
         policy = ScopePolicy.from_target(
             payload.base_url,
@@ -79,7 +86,6 @@ def create_target(
             path_prefix=payload.path_prefix,
             allow_private_ips=settings.allow_private_targets,
         )
-        # Validate syntax & IP literals without blocking API requests on external DNS lookups.
         policy.validate_url(payload.base_url, resolve_dns=False)
     except ScopeViolationError as exc:
         raise HTTPException(
@@ -89,7 +95,9 @@ def create_target(
 
     parsed = urlparse(payload.base_url)
     hostname = normalize_host(parsed.hostname or "")
-    norm_prefix = payload.path_prefix if payload.path_prefix.startswith("/") else f"/{payload.path_prefix}"
+    norm_prefix = (
+        payload.path_prefix if payload.path_prefix.startswith("/") else f"/{payload.path_prefix}"
+    )
 
     target = Target(
         organization_id=project.organization_id,
@@ -128,7 +136,7 @@ def list_targets(
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_verified_user),
 ) -> list[TargetOut]:
     if project_id is not None:
         project = db.get(Project, project_id)
@@ -154,7 +162,7 @@ def list_targets(
 def get_target(
     target_id: str,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_verified_user),
 ) -> TargetOut:
     target = db.get(Target, target_id)
     if target is None:
@@ -168,7 +176,7 @@ def get_target(
 def get_target_challenge(
     target_id: str,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_verified_user),
 ) -> VerificationChallengeOut:
     target = db.get(Target, target_id)
     if target is None:
@@ -177,12 +185,112 @@ def get_target_challenge(
     return _build_challenge(target)
 
 
+@router.post("/{target_id}/verify", response_model=TargetVerificationOut)
+def verify_target_ownership(
+    target_id: str,
+    request: Request,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_verified_user),
+    settings: Settings = Depends(get_settings),
+    verifiers: dict = Depends(get_target_verifier),
+) -> TargetVerificationOut:
+    """Executes DNS TXT or HTTP-file proof verification; updates status only on success."""
+    target = db.get(Target, target_id)
+    if target is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Target not found.")
+    get_org_membership(db, current_user, target.organization_id, allowed_roles=WRITE_ROLES)
+
+    if target.verification_method == "dns_txt":
+        result = verifiers["dns_txt"](target.hostname, target.verification_token)
+    elif target.verification_method == "http_file":
+        policy = ScopePolicy.from_target(
+            target.base_url,
+            allow_subdomains=False,
+            path_prefix="/",
+            allow_private_ips=settings.allow_private_targets,
+        )
+        result = verifiers["http_file"](
+            target.base_url,
+            target.verification_token,
+            scope_policy=policy,
+        )
+    else:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Unsupported verification method '{target.verification_method}'.",
+        )
+
+    if not result.verified:
+        record_audit_event(
+            db,
+            action="target.verification_failed",
+            organization_id=target.organization_id,
+            actor_id=current_user.id,
+            resource_type="target",
+            resource_id=target.id,
+            ip_address=_client_ip(request),
+            details={"method": result.method, "reason": result.detail},
+        )
+        db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=result.detail,
+        )
+
+    now = utcnow()
+    target.verification_status = "verified"
+    target.verified_at = now
+    target.status = "verified"
+
+    record_audit_event(
+        db,
+        action="target.verified",
+        organization_id=target.organization_id,
+        actor_id=current_user.id,
+        resource_type="target",
+        resource_id=target.id,
+        ip_address=_client_ip(request),
+        details={"method": result.method, "hostname": target.hostname},
+    )
+    db.commit()
+    db.refresh(target)
+    return TargetVerificationOut(
+        verified=True,
+        method=result.method,
+        verification_status=target.verification_status,
+        verified_at=target.verified_at,
+        detail=result.detail,
+    )
+
+
+@router.get("/{target_id}/scan-readiness", response_model=ScanReadinessOut)
+def get_scan_readiness(
+    target_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_verified_user),
+) -> ScanReadinessOut:
+    """Checks both ownership verification AND active written authorization before scanning."""
+    target = db.get(Target, target_id)
+    if target is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Target not found.")
+    get_org_membership(db, current_user, target.organization_id, allowed_roles=READ_ROLES)
+
+    eligible, ownership_verified, has_auth, reasons = evaluate_scan_eligibility(db, target)
+    return ScanReadinessOut(
+        target_id=target.id,
+        eligible=eligible,
+        ownership_verified=ownership_verified,
+        has_active_authorization=has_auth,
+        reasons=reasons,
+    )
+
+
 @router.delete("/{target_id}", status_code=status.HTTP_204_NO_CONTENT, response_class=Response)
 def delete_target(
     target_id: str,
     request: Request,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_verified_user),
 ) -> Response:
     target = db.get(Target, target_id)
     if target is None:
@@ -213,7 +321,7 @@ def record_authorization(
     payload: AuthorizationCreate,
     request: Request,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_verified_user),
 ) -> AuthorizationOut:
     target = db.get(Target, target_id)
     if target is None:
@@ -270,7 +378,7 @@ def record_authorization(
 def list_authorizations(
     target_id: str,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_verified_user),
 ) -> list[AuthorizationOut]:
     target = db.get(Target, target_id)
     if target is None:

@@ -1,4 +1,9 @@
-"""Project, authorized target, and written authorization ORM models."""
+"""Project, authorized target, and written authorization ORM models.
+
+Includes composite unique constraints and composite foreign keys so the
+database itself prevents cross-organization mismatches between organizations,
+projects, targets, and authorization records.
+"""
 
 from __future__ import annotations
 
@@ -6,7 +11,15 @@ import uuid
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, String, Text
+from sqlalchemy import (
+    Boolean,
+    DateTime,
+    ForeignKey,
+    ForeignKeyConstraint,
+    String,
+    Text,
+    UniqueConstraint,
+)
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from ..database.base import Base
@@ -25,6 +38,9 @@ def _utcnow() -> datetime:
 
 class Project(Base):
     __tablename__ = "projects"
+    __table_args__ = (
+        UniqueConstraint("id", "organization_id", name="uq_projects_id_org"),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
     organization_id: Mapped[str] = mapped_column(
@@ -47,12 +63,23 @@ class Project(Base):
 
     organization: Mapped[Organization] = relationship(back_populates="projects")
     targets: Mapped[list[Target]] = relationship(
-        back_populates="project", cascade="all, delete-orphan"
+        back_populates="project",
+        cascade="all, delete-orphan",
+        foreign_keys="Target.project_id",
     )
 
 
 class Target(Base):
     __tablename__ = "targets"
+    __table_args__ = (
+        UniqueConstraint("id", "organization_id", name="uq_targets_id_org"),
+        ForeignKeyConstraint(
+            ["project_id", "organization_id"],
+            ["projects.id", "projects.organization_id"],
+            name="fk_targets_project_org_consistency",
+            ondelete="CASCADE",
+        ),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
     organization_id: Mapped[str] = mapped_column(
@@ -61,9 +88,7 @@ class Target(Base):
         index=True,
         nullable=False,
     )
-    project_id: Mapped[str] = mapped_column(
-        String(36), ForeignKey("projects.id", ondelete="CASCADE"), index=True, nullable=False
-    )
+    project_id: Mapped[str] = mapped_column(String(36), index=True, nullable=False)
     name: Mapped[str] = mapped_column(String(150), nullable=False)
     base_url: Mapped[str] = mapped_column(String(512), nullable=False)
     hostname: Mapped[str] = mapped_column(String(255), index=True, nullable=False)
@@ -85,9 +110,16 @@ class Target(Base):
         DateTime(timezone=True), default=_utcnow, onupdate=_utcnow, nullable=False
     )
 
-    project: Mapped[Project] = relationship(back_populates="targets")
+    project: Mapped[Project] = relationship(
+        back_populates="targets",
+        foreign_keys=[project_id],
+        overlaps="authorizations,target",
+    )
     authorizations: Mapped[list[AuthorizationRecord]] = relationship(
-        back_populates="target", cascade="all, delete-orphan"
+        back_populates="target",
+        cascade="all, delete-orphan",
+        foreign_keys="AuthorizationRecord.target_id",
+        overlaps="project,targets",
     )
 
 
@@ -95,6 +127,14 @@ class AuthorizationRecord(Base):
     """Written permission & rules of engagement, separate from domain ownership proof."""
 
     __tablename__ = "authorizations"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["target_id", "organization_id"],
+            ["targets.id", "targets.organization_id"],
+            name="fk_authorizations_target_org_consistency",
+            ondelete="CASCADE",
+        ),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
     organization_id: Mapped[str] = mapped_column(
@@ -103,9 +143,7 @@ class AuthorizationRecord(Base):
         index=True,
         nullable=False,
     )
-    target_id: Mapped[str] = mapped_column(
-        String(36), ForeignKey("targets.id", ondelete="CASCADE"), index=True, nullable=False
-    )
+    target_id: Mapped[str] = mapped_column(String(36), index=True, nullable=False)
     approved_by_id: Mapped[str | None] = mapped_column(
         String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
     )
@@ -120,4 +158,8 @@ class AuthorizationRecord(Base):
         DateTime(timezone=True), default=_utcnow, nullable=False
     )
 
-    target: Mapped[Target] = relationship(back_populates="authorizations")
+    target: Mapped[Target] = relationship(
+        back_populates="authorizations",
+        foreign_keys=[target_id],
+        overlaps="project,targets",
+    )

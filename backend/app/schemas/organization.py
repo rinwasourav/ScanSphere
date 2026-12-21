@@ -4,13 +4,19 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 
 from ..core.permissions import Role
+from .validators import strip_non_empty
 
 
 class OrganizationCreate(BaseModel):
     name: str = Field(min_length=2, max_length=150)
+
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, value: str) -> str:
+        return strip_non_empty(value, min_len=2, field_name="name")
 
 
 class OrganizationOut(BaseModel):

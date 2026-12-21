@@ -18,11 +18,13 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 from app.core.config import Settings, get_settings
+from app.core.rate_limit import SlidingWindowRateLimiter, get_rate_limiter
 from app.core.security import verify_password
 from app.database.base import Base
 from app.database.session import create_db_engine, get_db
 from app.main import create_app
 from app.models.user import User
+from app.services.email import InMemoryEmailSender, get_email_sender
 
 
 @pytest.fixture
@@ -38,12 +40,16 @@ def api_env(tmp_path):
         secret_key="test-secret-key-that-is-well-over-32-chars-long!",
         max_failed_login_attempts=3,
         account_lockout_minutes=15,
+        login_rate_limit_per_ip=100,
+        login_rate_limit_per_email=50,
     )
     engine = create_db_engine(db_url)
     Base.metadata.create_all(bind=engine)
     session_local = sessionmaker(
         bind=engine, autoflush=False, autocommit=False, expire_on_commit=False
     )
+    email_sender = InMemoryEmailSender()
+    rate_limiter = SlidingWindowRateLimiter()
 
     app = create_app(test_settings)
 
@@ -56,14 +62,25 @@ def api_env(tmp_path):
 
     app.dependency_overrides[get_db] = _override_db
     app.dependency_overrides[get_settings] = lambda: test_settings
+    app.dependency_overrides[get_email_sender] = lambda: email_sender
+    app.dependency_overrides[get_rate_limiter] = lambda: rate_limiter
 
     with TestClient(app) as client:
-        yield client, session_local
+        yield client, session_local, email_sender
 
     engine.dispose()
 
 
-def _register(client: TestClient, email: str, password: str, org_name: str, full_name: str = "User"):
+def _register(
+    client: TestClient,
+    email: str,
+    password: str,
+    org_name: str,
+    full_name: str = "User",
+    *,
+    email_sender: InMemoryEmailSender | None = None,
+    verify: bool = True,
+):
     resp = client.post(
         "/api/v1/auth/register",
         json={
@@ -74,6 +91,10 @@ def _register(client: TestClient, email: str, password: str, org_name: str, full
         },
     )
     assert resp.status_code == 201, resp.text
+    if verify and email_sender is not None:
+        token = email_sender.sent[-1].metadata["token"]
+        verify_resp = client.post("/api/v1/auth/verify-email", json={"token": token})
+        assert verify_resp.status_code == 200, verify_resp.text
     return resp.json()
 
 
@@ -91,7 +112,7 @@ def _auth_headers(tokens: dict) -> dict[str, str]:
 
 
 def test_health_and_security_headers(api_env):
-    client, _ = api_env
+    client, _, _ = api_env
     root_health = client.get("/health")
     assert root_health.status_code == 200
     assert root_health.json()["status"] == "ok"
@@ -104,9 +125,17 @@ def test_health_and_security_headers(api_env):
 
 
 def test_register_hashes_password_with_argon2id_and_creates_org(api_env):
-    client, session_local = api_env
-    user_data = _register(client, "alice@example.com", "StrongPassword123!", "Acme Security", "Alice")
+    client, session_local, email_sender = api_env
+    user_data = _register(
+        client,
+        "alice@example.com",
+        "StrongPassword123!",
+        "Acme Security",
+        "Alice",
+        email_sender=email_sender,
+    )
     assert user_data["email"] == "alice@example.com"
+    assert user_data["email_verified"] is False
 
     # Duplicate registration rejected
     dup = client.post(
@@ -119,6 +148,7 @@ def test_register_hashes_password_with_argon2id_and_creates_org(api_env):
         user = db.scalar(select(User).where(User.email == "alice@example.com"))
         assert user is not None
         assert user.password_hash.startswith("$argon2id$")
+        assert user.email_verified is True
         assert verify_password("StrongPassword123!", user.password_hash)
 
     tokens = _login(client, "alice@example.com", "StrongPassword123!")
@@ -130,9 +160,9 @@ def test_register_hashes_password_with_argon2id_and_creates_org(api_env):
     assert body["memberships"][0]["role"] == "org_admin"
 
 
-def test_login_lockout_after_repeated_failures(api_env):
-    client, _ = api_env
-    _register(client, "bob@example.com", "StrongPassword123!", "Bob Org")
+def test_login_lockout_after_repeated_failures_returns_generic_401(api_env):
+    client, session_local, email_sender = api_env
+    _register(client, "bob@example.com", "StrongPassword123!", "Bob Org", email_sender=email_sender)
 
     for _ in range(3):
         bad = client.post(
@@ -140,18 +170,26 @@ def test_login_lockout_after_repeated_failures(api_env):
             json={"email": "bob@example.com", "password": "wrong-password"},
         )
         assert bad.status_code == 401
+        assert bad.json()["error"]["message"] == "Invalid email or password."
 
-    # Even with the right password, account is now locked (max_failed_login_attempts=3).
+    # Account is locked: even correct password returns identical 401 (no enumeration).
     locked = client.post(
         "/api/v1/auth/login",
         json={"email": "bob@example.com", "password": "StrongPassword123!"},
     )
-    assert locked.status_code == 423
+    assert locked.status_code == 401
+    assert locked.json()["error"]["message"] == "Invalid email or password."
+
+    with session_local() as db:
+        bob = db.scalar(select(User).where(User.email == "bob@example.com"))
+        assert bob is not None and bob.locked_until is not None
 
 
 def test_refresh_rotation_reuse_detection_and_logout(api_env):
-    client, _ = api_env
-    _register(client, "carol@example.com", "StrongPassword123!", "Carol Org")
+    client, _, email_sender = api_env
+    _register(
+        client, "carol@example.com", "StrongPassword123!", "Carol Org", email_sender=email_sender
+    )
     tokens_1 = _login(client, "carol@example.com", "StrongPassword123!")
 
     # Rotate refresh token once
@@ -169,7 +207,7 @@ def test_refresh_rotation_reuse_detection_and_logout(api_env):
     )
     assert after_replay.status_code == 401
 
-    # Fresh login + logout invalidates that refresh token.
+    # Fresh login + logout invalidates both the refresh token AND access token.
     tokens_3 = _login(client, "carol@example.com", "StrongPassword123!")
     out = client.post(
         "/api/v1/auth/logout",
@@ -178,17 +216,36 @@ def test_refresh_rotation_reuse_detection_and_logout(api_env):
     )
     assert out.status_code == 204
     assert (
-        client.post("/api/v1/auth/refresh", json={"refresh_token": tokens_3["refresh_token"]}).status_code
+        client.post(
+            "/api/v1/auth/refresh", json={"refresh_token": tokens_3["refresh_token"]}
+        ).status_code
         == 401
     )
+    assert client.get("/api/v1/auth/me", headers=_auth_headers(tokens_3)).status_code == 401
 
 
 def test_cross_tenant_isolation_and_rbac(api_env):
-    client, _ = api_env
-    _register(client, "admin_a@example.com", "StrongPassword123!", "Org A")
-    _register(client, "admin_b@example.com", "StrongPassword123!", "Org B")
-    _register(client, "analyst@example.com", "StrongPassword123!", "Analyst Personal")
-    _register(client, "viewer@example.com", "StrongPassword123!", "Viewer Personal")
+    client, _, email_sender = api_env
+    _register(
+        client, "admin_a@example.com", "StrongPassword123!", "Org A", email_sender=email_sender
+    )
+    _register(
+        client, "admin_b@example.com", "StrongPassword123!", "Org B", email_sender=email_sender
+    )
+    _register(
+        client,
+        "analyst@example.com",
+        "StrongPassword123!",
+        "Analyst Personal",
+        email_sender=email_sender,
+    )
+    _register(
+        client,
+        "viewer@example.com",
+        "StrongPassword123!",
+        "Viewer Personal",
+        email_sender=email_sender,
+    )
 
     tok_a = _login(client, "admin_a@example.com", "StrongPassword123!")
     tok_b = _login(client, "admin_b@example.com", "StrongPassword123!")
@@ -244,13 +301,20 @@ def test_cross_tenant_isolation_and_rbac(api_env):
     )
 
     # Viewer can read the project, cannot delete it, cannot view audit logs.
-    assert client.get(f"/api/v1/projects/{project_id}", headers=_auth_headers(tok_viewer)).status_code == 200
     assert (
-        client.delete(f"/api/v1/projects/{project_id}", headers=_auth_headers(tok_viewer)).status_code
+        client.get(f"/api/v1/projects/{project_id}", headers=_auth_headers(tok_viewer)).status_code
+        == 200
+    )
+    assert (
+        client.delete(
+            f"/api/v1/projects/{project_id}", headers=_auth_headers(tok_viewer)
+        ).status_code
         == 403
     )
     assert (
-        client.delete(f"/api/v1/projects/{project_id}", headers=_auth_headers(tok_analyst)).status_code
+        client.delete(
+            f"/api/v1/projects/{project_id}", headers=_auth_headers(tok_analyst)
+        ).status_code
         == 403
     )
     assert (
@@ -261,7 +325,10 @@ def test_cross_tenant_isolation_and_rbac(api_env):
     )
 
     # Cross-tenant isolation: Admin B must NOT see or mutate Org A's resources.
-    assert client.get(f"/api/v1/projects/{project_id}", headers=_auth_headers(tok_b)).status_code == 404
+    assert (
+        client.get(f"/api/v1/projects/{project_id}", headers=_auth_headers(tok_b)).status_code
+        == 404
+    )
     assert (
         client.patch(
             f"/api/v1/projects/{project_id}",
@@ -287,7 +354,6 @@ def test_cross_tenant_isolation_and_rbac(api_env):
         == 404
     )
 
-    # Org A admin sees audit logs with zero secret fields.
     logs_resp = client.get(
         f"/api/v1/organizations/{org_a_id}/audit-logs", headers=_auth_headers(tok_a)
     )
@@ -298,8 +364,10 @@ def test_cross_tenant_isolation_and_rbac(api_env):
 
 
 def test_target_ssrf_validation_and_separate_authorization_record(api_env):
-    client, _ = api_env
-    _register(client, "owner@example.com", "StrongPassword123!", "Target Org")
+    client, _, email_sender = api_env
+    _register(
+        client, "owner@example.com", "StrongPassword123!", "Target Org", email_sender=email_sender
+    )
     tok = _login(client, "owner@example.com", "StrongPassword123!")
     org_id = client.get("/api/v1/auth/me", headers=_auth_headers(tok)).json()["memberships"][0][
         "organization_id"
@@ -310,7 +378,6 @@ def test_target_ssrf_validation_and_separate_authorization_record(api_env):
         headers=_auth_headers(tok),
     ).json()["id"]
 
-    # Cloud mode rejects private/metadata/non-HTTP targets and embedded credentials.
     for bad_url in [
         "http://127.0.0.1:8080/",
         "http://169.254.169.254/latest/meta-data/",
@@ -324,7 +391,6 @@ def test_target_ssrf_validation_and_separate_authorization_record(api_env):
         )
         assert r.status_code == 400, f"{bad_url} should be rejected, got {r.status_code}"
 
-    # Valid target returns ownership verification challenge.
     created = client.post(
         "/api/v1/targets",
         json={
@@ -341,7 +407,6 @@ def test_target_ssrf_validation_and_separate_authorization_record(api_env):
     assert target["challenge"]["dns_record_name"] == "_scansphere-verify.app.example.com"
     assert target["challenge"]["token"].startswith("scansphere-verify-")
 
-    # Reject missing permission attestation and expired authorization.
     future = (datetime.now(timezone.utc) + timedelta(days=30)).isoformat()
     past = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
     assert (
@@ -361,7 +426,6 @@ def test_target_ssrf_validation_and_separate_authorization_record(api_env):
         == 400
     )
 
-    # Record valid written authorization (kept separate from ownership verification).
     auth_resp = client.post(
         f"/api/v1/targets/{target['id']}/authorizations",
         json={
@@ -377,7 +441,6 @@ def test_target_ssrf_validation_and_separate_authorization_record(api_env):
     assert auth_resp.status_code == 201
     assert auth_resp.json()["reference_document"] == "SOW-2026-042"
 
-    # Unauthenticated access rejected everywhere.
     assert client.get("/api/v1/projects").status_code == 401
     assert client.get("/api/v1/targets").status_code == 401
 
@@ -396,6 +459,8 @@ def test_alembic_upgrade_and_downgrade_round_trip(tmp_path):
     expected = {
         "users",
         "refresh_sessions",
+        "email_verification_tokens",
+        "revoked_access_tokens",
         "organizations",
         "memberships",
         "projects",
@@ -414,6 +479,22 @@ def test_alembic_upgrade_and_downgrade_round_trip(tmp_path):
 
 
 def test_production_settings_guards():
+    # Missing explicit secret_key in production must fail.
+    with pytest.raises(ValueError):
+        Settings(
+            environment="production",
+            debug=False,
+            database_url="postgresql+psycopg://u:p@db/scansphere",
+        )
+    # Placeholder secret_key must fail.
+    with pytest.raises(ValueError):
+        Settings(
+            environment="production",
+            debug=False,
+            secret_key="change_me_" + "a" * 40,
+            database_url="postgresql+psycopg://u:p@db/scansphere",
+        )
+    # Short secret_key must fail.
     with pytest.raises(ValueError):
         Settings(
             environment="production",
@@ -421,13 +502,15 @@ def test_production_settings_guards():
             secret_key="short",
             database_url="postgresql+psycopg://u:p@db/scansphere",
         )
+    # SQLite in production must fail.
     with pytest.raises(ValueError):
         Settings(
             environment="production",
             debug=False,
-            secret_key="x" * 40,
+            secret_key="x" * 48,
             database_url="sqlite:///./prod.db",
         )
+    # Private targets in cloud mode must fail.
     with pytest.raises(ValueError):
         Settings(
             deployment_mode="cloud",

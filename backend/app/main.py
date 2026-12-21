@@ -11,6 +11,21 @@ from .api.v1.router import api_v1_router
 from .core.config import Settings, get_settings
 
 
+def _sanitize_validation_errors(errors: list[dict]) -> list[dict[str, str]]:
+    """Strips raw user inputs and internal validator context from 422 responses."""
+    sanitized: list[dict[str, str]] = []
+    for err in errors:
+        loc_parts = [str(part) for part in err.get("loc", ())]
+        sanitized.append(
+            {
+                "field": ".".join(loc_parts),
+                "message": str(err.get("msg", "Invalid value.")),
+                "type": str(err.get("type", "validation_error")),
+            }
+        )
+    return sanitized
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     cfg = settings or get_settings()
 
@@ -56,7 +71,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "error": {
                     "code": 422,
                     "message": "Request validation failed.",
-                    "details": exc.errors(),
+                    "details": _sanitize_validation_errors(list(exc.errors())),
                 }
             },
         )

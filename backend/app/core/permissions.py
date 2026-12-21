@@ -1,4 +1,4 @@
-"""Server-side authentication and RBAC authorization dependencies."""
+"""Server-side authentication, revocation, email-verification, and RBAC dependencies."""
 
 from __future__ import annotations
 
@@ -6,14 +6,14 @@ from collections.abc import Iterable
 from enum import Enum
 
 import jwt
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ..database.session import get_db
 from ..models.organization import Membership
-from ..models.user import User
+from ..models.user import RevokedAccessToken, User
 from .config import Settings, get_settings
 from .security import decode_access_token
 
@@ -38,11 +38,12 @@ ADMIN_ROLES = frozenset({Role.SUPER_ADMIN.value, Role.ORG_ADMIN.value})
 
 
 def get_current_user(
+    request: Request,
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> User:
-    """Authenticates the caller from the Bearer JWT access token."""
+    """Authenticates the caller and rejects revoked or version-stale access tokens."""
     if credentials is None or credentials.scheme.lower() != "bearer":
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -58,6 +59,14 @@ def get_current_user(
             headers={"WWW-Authenticate": "Bearer"},
         ) from exc
 
+    jti = payload.get("jti")
+    if db.get(RevokedAccessToken, jti) is not None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Access token has been revoked.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
     user_id = payload.get("sub")
     user = db.get(User, user_id)
     if user is None or not user.is_active:
@@ -66,7 +75,26 @@ def get_current_user(
             detail="User account is inactive or no longer exists.",
             headers={"WWW-Authenticate": "Bearer"},
         )
+
+    if payload.get("ver") != user.token_version:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Access token is no longer valid.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    request.state.access_token_payload = payload
     return user
+
+
+def require_verified_user(current_user: User = Depends(get_current_user)) -> User:
+    """Blocks unverified accounts from accessing protected platform resources."""
+    if not current_user.email_verified:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Email verification is required before accessing this resource.",
+        )
+    return current_user
 
 
 def get_org_membership(
@@ -89,7 +117,6 @@ def get_org_membership(
     )
     if membership is None:
         if user.is_super_admin:
-            # Synthesize super_admin membership check only for explicit platform admins.
             return Membership(
                 user_id=user.id,
                 organization_id=organization_id,
