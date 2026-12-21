@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import timezone
+from datetime import UTC
 from urllib.parse import urlparse
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
@@ -337,7 +337,7 @@ def record_authorization(
     expires_at = (
         payload.expires_at
         if payload.expires_at.tzinfo is not None
-        else payload.expires_at.replace(tzinfo=timezone.utc)
+        else payload.expires_at.replace(tzinfo=UTC)
     )
     if expires_at <= utcnow():
         raise HTTPException(

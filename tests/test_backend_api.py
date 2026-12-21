@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import sys
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -407,8 +407,8 @@ def test_target_ssrf_validation_and_separate_authorization_record(api_env):
     assert target["challenge"]["dns_record_name"] == "_scansphere-verify.app.example.com"
     assert target["challenge"]["token"].startswith("scansphere-verify-")
 
-    future = (datetime.now(timezone.utc) + timedelta(days=30)).isoformat()
-    past = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
+    future = (datetime.now(UTC) + timedelta(days=30)).isoformat()
+    past = (datetime.now(UTC) - timedelta(days=1)).isoformat()
     assert (
         client.post(
             f"/api/v1/targets/{target['id']}/authorizations",

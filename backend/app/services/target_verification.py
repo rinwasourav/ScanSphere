@@ -5,7 +5,7 @@ from __future__ import annotations
 import hmac
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from urllib.parse import urljoin
 
 import dns.exception
@@ -160,7 +160,7 @@ def evaluate_scan_eligibility(
 
     Returns ``(eligible, ownership_verified, has_active_authorization, reasons)``.
     """
-    current_time = now or datetime.now(timezone.utc)
+    current_time = now or datetime.now(UTC)
     reasons: list[str] = []
 
     ownership_verified = (
@@ -183,7 +183,7 @@ def evaluate_scan_eligibility(
         exp = (
             record.expires_at
             if record.expires_at.tzinfo is not None
-            else record.expires_at.replace(tzinfo=timezone.utc)
+            else record.expires_at.replace(tzinfo=UTC)
         )
         if exp > current_time:
             has_active_auth = True

@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import secrets
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from sqlalchemy import select, update
@@ -63,7 +63,7 @@ def _client_ip(request: Request) -> str:
 
 def _ensure_utc(dt: datetime | None) -> datetime | None:
     if dt is not None and dt.tzinfo is None:
-        return dt.replace(tzinfo=timezone.utc)
+        return dt.replace(tzinfo=UTC)
     return dt
 
 
@@ -522,7 +522,7 @@ def logout(
             RevokedAccessToken(
                 jti=jti,
                 user_id=current_user.id,
-                expires_at=datetime.fromtimestamp(int(exp_ts), tz=timezone.utc),
+                expires_at=datetime.fromtimestamp(int(exp_ts), tz=UTC),
                 revoked_at=now,
             )
         )

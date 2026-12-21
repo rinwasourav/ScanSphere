@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import sys
 import threading
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -205,7 +205,7 @@ def test_expired_email_verification_token_is_rejected(tmp_path):
             with session_local() as db:
                 row = db.scalar(select(EmailVerificationToken))
                 assert row is not None
-                row.expires_at = datetime.now(timezone.utc) - timedelta(minutes=5)
+                row.expires_at = datetime.now(UTC) - timedelta(minutes=5)
                 db.commit()
 
             resp = client.post("/api/v1/auth/verify-email", json={"token": raw_token})
@@ -426,7 +426,7 @@ def test_target_verify_and_scan_readiness_gate(tmp_path):
             assert readiness_2["has_active_authorization"] is False
 
             # Adding active written authorization unlocks scan eligibility.
-            future = (datetime.now(timezone.utc) + timedelta(days=14)).isoformat()
+            future = (datetime.now(UTC) + timedelta(days=14)).isoformat()
             auth_resp = client.post(
                 f"/api/v1/targets/{tid}/authorizations",
                 json={
@@ -462,7 +462,7 @@ def test_alembic_0002_preserves_data_and_enforces_org_consistency(tmp_path):
     # Start at 0001 and insert real rows.
     command.upgrade(cfg, "0001_initial_schema")
     engine = create_db_engine(db_url)
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     with engine.begin() as conn:
         conn.execute(
             insert(Organization.__table__).values(

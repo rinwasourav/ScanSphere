@@ -14,7 +14,7 @@ import os
 import sys
 import threading
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -180,7 +180,7 @@ def test_postgres_alembic_upgrade_downgrade_and_data_preservation(pg_url: str):
     # 1. Initial migration 0001 and seed existing rows.
     command.upgrade(cfg, "0001_initial_schema")
     engine = create_db_engine(pg_url)
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     with engine.begin() as conn:
         conn.execute(
             insert(Organization.__table__).values(
