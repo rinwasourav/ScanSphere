@@ -110,3 +110,31 @@ jobs:
       - name: Run PostgreSQL and Redis integration test suites
         run: |
           pytest -v tests/test_postgres_integration.py tests/test_redis_integration.py
+
+  docker-worker-verify:
+    name: Docker Worker Build & Hardening Check
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build hardened non-root worker image
+        run: |
+          docker build -f infrastructure/docker/Dockerfile.worker -t scansphere-worker:ci .
+
+      - name: Verify non-root UID, no Docker socket, read-only runtime, and imports
+        run: |
+          docker run --rm \
+            --read-only \
+            --tmpfs /tmp:size=64m,mode=1777 \
+            --cap-drop ALL \
+            --security-opt no-new-privileges:true \
+            --entrypoint sh \
+            scansphere-worker:ci \
+            -c '
+              set -eu
+              test "$(id -u)" = "10001"
+              test "$(id -g)" = "10001"
+              test ! -e /var/run/docker.sock
+              python -c "import webscanner, celery, redis; from app.workers.celery_app import celery_app; assert celery_app.conf.task_serializer == \"json\"; print(\"WORKER_VERIFY_OK\")"
+            '

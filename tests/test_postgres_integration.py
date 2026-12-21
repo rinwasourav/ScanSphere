@@ -295,6 +295,77 @@ def test_postgres_alembic_upgrade_downgrade_and_data_preservation(pg_url: str):
         with pytest.raises(IntegrityError):
             db.commit()
         db.rollback()
+
+        # Phase 2: cross-org Scan FK mismatch must raise IntegrityError in PostgreSQL.
+        from app.models.scan import Evidence, Finding, Scan
+
+        db.add(
+            Scan(
+                id=str(uuid.uuid4()),
+                organization_id="pg-org-b",
+                project_id="pg-proj-a",
+                target_id="pg-targ-a",
+                status="queued",
+            )
+        )
+        with pytest.raises(IntegrityError):
+            db.commit()
+        db.rollback()
+
+        # Phase 2: partial unique index allows at most one active scan per target.
+        db.add(
+            Scan(
+                id="pg-scan-1",
+                organization_id="pg-org-a",
+                project_id="pg-proj-a",
+                target_id="pg-targ-a",
+                status="queued",
+            )
+        )
+        db.commit()
+        db.add(
+            Scan(
+                id="pg-scan-2",
+                organization_id="pg-org-a",
+                project_id="pg-proj-a",
+                target_id="pg-targ-a",
+                status="running",
+            )
+        )
+        with pytest.raises(IntegrityError):
+            db.commit()
+        db.rollback()
+
+        # Phase 2: cross-org Finding & Evidence FK mismatches must raise IntegrityError.
+        db.add(
+            Finding(
+                id="pg-find-1",
+                organization_id="pg-org-a",
+                project_id="pg-proj-a",
+                target_id="pg-targ-a",
+                fingerprint="a" * 64,
+                vulnerability_type="SQL Injection (SQLi)",
+                title="SQL Injection (SQLi)",
+                endpoint="https://pg.example.com/search",
+                http_method="GET",
+                parameter="q",
+                severity="CRITICAL",
+                confidence="high",
+                verification_status="confirmed",
+            )
+        )
+        db.commit()
+        db.add(
+            Evidence(
+                id=str(uuid.uuid4()),
+                organization_id="pg-org-b",
+                finding_id="pg-find-1",
+                indicator="cross-org",
+            )
+        )
+        with pytest.raises(IntegrityError):
+            db.commit()
+        db.rollback()
     engine.dispose()
 
     # 3. Downgrade to base and re-upgrade to head.
